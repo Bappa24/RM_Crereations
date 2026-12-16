@@ -1,0 +1,2088 @@
+const KEY = 'rm-premium-demo-v2';
+const initial = { products: [{ id: 1, name: 'Pearl Earrings', category: 'Jewellery', price: 499, stock: 12 }, { id: 2, name: 'Handmade Fridge Magnet', category: 'Gifts', price: 199, stock: 30 }, { id: 3, name: 'MDF Wall Hanging', category: 'Handicrafts', price: 899, stock: 8 }, { id: 4, name: 'Artisan Bead Kit', category: 'Making Materials', price: 299, stock: 25 }, { id: 5, name: 'Golden Pendant', category: 'Jewellery', price: 699, stock: 14 }, { id: 6, name: 'Handmade Gift Set', category: 'Gifts', price: 599, stock: 9 }], offers: [{ code: 'WELCOME10', percent: 10, active: true }], shipping: 60, freeAbove: 1500, payments: { cod: true, upi: true, card: false }, orders: [] };
+let storageWarning = '';
+function readStore() {
+    try {
+        const raw = localStorage.getItem(KEY);
+        if (!raw) return structuredClone(initial);
+        const stored = JSON.parse(raw);
+        if (!stored || typeof stored !== 'object' || !Array.isArray(stored.products) || !Array.isArray(stored.orders)) throw new Error('Invalid saved data');
+        return {...structuredClone(initial), ...stored};
+    } catch (err) {
+        storageWarning = 'Saved browser data could not be loaded. Login is available in demo mode, but changes may not be saved. Open the original file in Chrome or use a local server.';
+        return structuredClone(initial);
+    }
+}
+let data = readStore(), cart = {}, role = '', username = '', page = 'Store';
+// Never treat cached catalog/orders as the authoritative database.
+data.products = []; data.orders = []; data.offers = [];
+data.payments = {cod:false, upi:false, card:false};
+data.paymentDetails = {name:'',upiId:'',qr:''};
+let rmDataReady = false;
+const $ = id => document.getElementById(id), save = () => localStorage.setItem(KEY, JSON.stringify(data)), rs = n => '₹' + Number(n).toLocaleString('en-IN'), safe = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function go(p) { if (p === 'Admin Login' || p === 'Customer Login')
+    p = 'Login'; if (qrBusy)
+    return alert('QR upload is still processing.'); if (page !== p)
+    draftQR = null; if (photoBusy)
+    return alert('Photo upload is still processing.'); if (page !== p)
+    draftPhotos = []; page = p; render(); }
+function auth() { if (role !== 'admin') {
+    go('Admin Login');
+    return false;
+} return true; }
+async function login() {
+    const email = $('user').value.trim();
+    const password = $('pass').value;
+    const error = $('loginError');
+
+    error.textContent = '';
+
+    try {
+        if (!window.RMAuth) {
+            throw new Error('Firebase is not loaded.');
+        }
+
+        const result = await window.RMAuth.emailLogin(
+            email, password
+        );
+
+        role = window.RMAuth.getUserRole(result.user);
+        username = result.user.email;
+
+        go(role === 'admin' ? 'Products' : 'Store');
+
+    } catch (err) {
+        console.error(err);
+        error.textContent =
+            'Login failed. Check your email and password.';
+    }
+
+    return false;
+}
+async function loginWithGoogle() {
+    try {
+        const result = await window.RMAuth.googleLogin();
+
+        role = window.RMAuth.getUserRole(result.user);
+        username = result.user.email;
+
+        go(role === 'admin' ? 'Products' : 'Store');
+
+    } catch (err) {
+        console.error(err);
+        alert('Google Sign-In failed. Please try again.');
+    }
+}
+
+async function createAccount() {
+    const email = $('user').value.trim();
+    const password = $('pass').value;
+
+    if (!email || password.length < 6) {
+        return alert('Enter email and at least 6 password characters.');
+    }
+
+    try {
+        await window.RMAuth.registerCustomer(email, password);
+        await window.RMAuth.firebaseLogout();
+
+        alert('Account created. Please check your verification email.');
+
+    } catch (err) {
+        console.error(err);
+        alert(err.message);
+    }
+}
+
+async function forgotPassword() {
+    const email = $('user').value.trim();
+
+    if (!email) {
+        return alert('Please enter your email address.');
+    }
+
+    try {
+        await window.RMAuth.resetPassword(email);
+        alert('If the account exists, a password reset email will be sent.');
+
+    } catch (err) {
+        console.error(err);
+        alert('Unable to request password reset.');
+    }
+}
+function home() { category = 'All'; query = ''; sort = 'featured'; go('Store'); window.scrollTo({ top: 0, behavior: 'smooth' }); }
+function accountAction() { if (role)
+    logout();
+else
+    go('Login'); }
+function refreshHeader() { $('headerLogin').textContent = role ? 'Logout' : 'Login'; $('headerLogin').title = role ? 'Signed in as ' + role : 'Sign in'; $('headerBag').textContent = 'Bag (' + Object.values(cart).reduce((a, b) => a + b, 0) + ')'; let mark = $('brandMark'); if (validQR(data.brandLogo)) {
+    mark.classList.add('has-logo');
+    mark.innerHTML = `<img src="${data.brandLogo}" alt="RM Creation logo">`;
+}
+else {
+    mark.classList.remove('has-logo');
+    mark.innerHTML = '<b>R<i>M</i></b>';
+} }
+async function uploadBrand(input) {
+    if (!auth()) return;
+    const f = input.files[0];
+    if (!f) return;
+    if (!/^image\/(png|jpeg|webp)$/.test(f.type) || f.size > 2000000)
+        return alert('Choose JPG, PNG or WebP up to 2 MB.');
+    try {
+        const src = await new Promise((resolve,reject)=>{
+            const reader = new FileReader();
+            reader.onload=()=>resolve(reader.result);
+            reader.onerror=reject; reader.readAsDataURL(f);
+        });
+        if (!validQR(src) || new Blob([src]).size > 850000)
+            throw new Error('Choose a smaller logo (encoded size under 850 KB).');
+        await window.RMDb.saveBranding(src);
+        data.brandLogo=src; render();
+        alert('Logo saved in Firebase.');
+    } catch(e) { alert('Unable to save logo: '+e.message); }
+}
+async function removeBrand() {
+    if (!auth()) return;
+    try {
+        await window.RMDb.saveBranding('');
+        data.brandLogo=''; render();
+    } catch(e) { alert('Unable to remove logo: '+e.message); }
+}
+async function logout() {
+    if (qrBusy || photoBusy) return;
+
+    try {
+        await window.RMAuth.firebaseLogout();
+
+        draftQR = null;
+        role = '';
+        username = '';
+        cart = {};
+
+        go('Store');
+
+    } catch (err) {
+        console.error(err);
+        alert('Logout failed. Please try again.');
+    }
+}
+function add(id) { let p = data.products.find(x => x.id === id); if (!rmDataReady || !p) return alert('Product data unavailable. Refresh the store.'); if ((cart[id] || 0) >= p.stock)
+    return alert('Out of stock'); cart[id] = (cart[id] || 0) + 1; render(); }
+function remove(id) { delete cart[id]; render(); }
+let draftPhotos = [], photoBusy = false;
+function photos(p) { return Array.isArray(p?.photos) ? p.photos.filter(x => typeof x === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(x)) : []; }
+function renderPhotos() { if (!$('photoPreview'))
+    return; $('photoPreview').innerHTML = draftPhotos.map((src, i) => `<figure><img src="${src}" alt="Photo ${i + 1}"><button class="secondary" onclick="draftPhotos.splice(${i},1);renderPhotos()">Remove ${i + 1}</button></figure>`).join(''); $('photoCount').textContent = `${draftPhotos.length}/4 photos · first photo is the cover`; }
+async function loadPhotos(input) { if (photoBusy)
+    return; const files = [...input.files]; input.value = ''; if (files.length + draftPhotos.length > 4)
+    return alert('Maximum four photos per product.'); photoBusy = true; const saveBtn = $('saveProductBtn'); saveBtn.disabled = true; input.disabled = true; try {
+    for (const f of files) {
+        if (!/^image\/(jpeg|png|webp)$/.test(f.type) || f.size > 15000000) {
+            alert('Choose JPG, PNG or WebP up to 15 MB.');
+            continue;
+        }
+        const u = URL.createObjectURL(f);
+        try {
+            const img = new Image();
+            img.src = u;
+            await img.decode();
+            const scale = Math.min(1, 900 / Math.max(img.width, img.height));
+            const c = document.createElement('canvas');
+            c.width = Math.max(1, Math.round(img.width * scale));
+            c.height = Math.max(1, Math.round(img.height * scale));
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#fff';
+            ctx.fillRect(0, 0, c.width, c.height);
+            ctx.drawImage(img, 0, 0, c.width, c.height);
+            draftPhotos.push(c.toDataURL('image/jpeg', .78));
+        }
+        finally {
+            URL.revokeObjectURL(u);
+        }
+    }
+}
+catch (e) {
+    alert('Could not read one of the photos. Try another file.');
+}
+finally {
+    photoBusy = false;
+    saveBtn.disabled = false;
+    input.disabled = false;
+    renderPhotos();
+} }
+async function saveProduct() {
+    if (!auth() || photoBusy) return;
+
+    let id = Number($('pid').value);
+    let name = $('pname').value.trim();
+    let category = $('pcat').value.trim();
+    let price = Number($('price').value);
+    let stock = Number($('stock').value);
+    let description = $('pdesc').value.trim();
+
+    if (!name || !category ||
+        !$('price').value || !$('stock').value ||
+        !Number.isFinite(price) || price < 0 ||
+        !Number.isSafeInteger(stock) || stock < 0) {
+        return alert('Enter valid product details.');
+    }
+
+    let product = {
+        id: id || Date.now(),
+        name,
+        category,
+        price,
+        stock,
+        description,
+        photos: [...draftPhotos]
+    };
+
+    if (new Blob([JSON.stringify(product)]).size > 900000) {
+        return alert('Product photos are too large.');
+    }
+
+    const btn = $('saveProductBtn');
+    btn.disabled = true;
+
+    try {
+        await window.RMDb.saveProduct(product);
+
+        data.products = data.products.filter(
+            p => p.id !== product.id
+        );
+
+        data.products.push(product);
+
+        try {
+            save();
+        } catch (err) {
+            console.warn('Local cache not saved.', err);
+        }
+
+        draftPhotos = [];
+        render();
+
+        alert('Product saved successfully in Firebase!');
+
+    } catch (err) {
+        console.error(err);
+        alert('Unable to save product: ' + err.message);
+    } finally {
+        btn.disabled = false;
+    }
+}
+function edit(id) { let p = data.products.find(x => x.id === id); ['pid', 'pname', 'pcat', 'price', 'stock', 'pdesc'].forEach((x, i) => $(x).value = [p.id, p.name, p.category, p.price, p.stock, p.description || ''][i]); draftPhotos = photos(p); renderPhotos(); scrollTo(0, 0); }
+async function del(id) {
+    if (!auth()) return;
+
+    if (!confirm('Delete this product permanently?')) {
+        return;
+    }
+
+    try {
+        await window.RMDb.deleteProduct(id);
+
+        data.products = data.products.filter(
+            p => p.id !== id
+        );
+
+        delete cart[id];
+
+        try {
+            save();
+        } catch (err) {
+            console.warn(err);
+        }
+
+        render();
+
+        alert('Product deleted successfully!');
+
+    } catch (err) {
+        console.error(err);
+        alert('Unable to delete product.');
+    }
+}
+async function offer() {
+    if (!auth()) return;
+
+    const code = $('ocode').value.trim().toUpperCase();
+    const percent = Number($('percent').value);
+
+    if (!code || !Number.isFinite(percent) ||
+        percent <= 0 || percent > 100) {
+        return alert('Enter valid coupon details.');
+    }
+
+    const offers = data.offers.filter(
+        o => o.code !== code
+    );
+
+    offers.push({
+        code,
+        percent,
+        active: true
+    });
+
+    try {
+        await window.RMDb.saveOffers(offers);
+
+        data.offers = offers;
+
+        render();
+
+        alert('Offer saved successfully in Firebase!');
+
+    } catch (err) {
+        console.error(err);
+        alert('Unable to save offer.');
+    }
+}
+async function toggle(i) {
+    if (!auth()) return;
+
+    if (!data.offers[i]) return;
+
+    const offers = data.offers.map((o, index) =>
+        index === i
+            ? {...o, active: !o.active}
+            : o
+    );
+
+    try {
+        await window.RMDb.saveOffers(offers);
+
+        data.offers = offers;
+
+        render();
+
+        alert('Offer status updated successfully!');
+
+    } catch (err) {
+        console.error(err);
+        alert('Unable to update offer.');
+    }
+}
+async function ship() {
+    if (!auth()) return;
+
+    const shipping = Number($('shipping').value);
+    const freeAbove = Number($('threshold').value);
+
+    if (!$('shipping').value.trim() ||
+        !$('threshold').value.trim() ||
+        !Number.isFinite(shipping) || shipping < 0 ||
+        !Number.isFinite(freeAbove) || freeAbove < 0) {
+        return alert('Enter valid shipping charges.');
+    }
+
+    try {
+        await window.RMDb.saveShipping(
+            shipping, freeAbove
+        );
+
+        data.shipping = shipping;
+        data.freeAbove = freeAbove;
+
+        render();
+
+        alert('Shipping settings saved successfully!');
+
+    } catch (err) {
+        console.error(err);
+        alert('Unable to save shipping settings.');
+    }
+}
+let draftQR = null, qrBusy = false;
+function paymentDetails() { return data.paymentDetails || { name: '', upiId: '', qr: '' }; }
+function validQR(src) { return typeof src === 'string' && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(src); }
+function qrPreview() { let src = draftQR === null ? paymentDetails().qr : draftQR; return validQR(src) ? `<img src="${src}" alt="Uploaded payment QR code" style="width:min(210px,100%);height:auto;background:white;padding:8px;border-radius:8px;image-rendering:auto">` : '<p class="muted">No QR uploaded.</p>'; }
+async function loadQR(input) { if (!auth() || qrBusy)
+    return; let f = input.files[0]; if (!f)
+    return; if (!/^image\/(png|jpeg|webp)$/.test(f.type) || f.size > 2000000) {
+    input.value = '';
+    return alert('Choose a JPG, PNG or WebP QR image up to 2 MB.');
+} qrBusy = true; let btn = $('paymentSaveBtn'); btn.disabled = true; try {
+    let src = await new Promise((resolve, reject) => { let r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = reject; r.readAsDataURL(f); });
+    if (!validQR(src))
+        throw Error();
+    draftQR = src;
+    if ($('qrPreview'))
+        $('qrPreview').innerHTML = qrPreview();
+}
+catch (e) {
+    alert('Could not read QR image.');
+}
+finally {
+    qrBusy = false;
+    btn.disabled = false;
+    input.value = '';
+} }
+async function paymentSave() {
+    if (!auth() || qrBusy) return;
+
+    const payments = {};
+
+    for (const k of ['cod', 'upi']) {
+        payments[k] = $('pay' + k).checked;
+    }
+
+    payments.card = false;
+    const name = $('payee').value.trim();
+    const upiId = $('upiId').value.trim();
+
+    const qr = draftQR === null
+        ? paymentDetails().qr
+        : draftQR;
+
+    if (upiId && !/^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$/.test(upiId)) {
+        return alert('Enter a valid UPI ID.');
+    }
+
+    if (payments.upi && (!name || upiId !== 'test@example')) {
+        return alert('For local testing, enter a demo payee name and UPI ID test@example. Never use real payment details.');
+    }
+
+    const details = {
+        name,
+        upiId,
+        qr: validQR(qr) ? qr : ''
+    };
+
+    const btn = $('paymentSaveBtn');
+    btn.disabled = true;
+
+    try {
+        await window.RMDb.savePayments(payments, details);
+
+        data.payments = payments;
+        data.paymentDetails = details;
+
+        draftQR = null;
+
+        render();
+
+        alert('Payment settings saved successfully in Firebase!');
+
+    } catch (err) {
+        console.error(err);
+        alert('Unable to save payment settings: ' + err.message);
+    } finally {
+        btn.disabled = false;
+    }
+}
+function configuredUPI() { let p = paymentDetails(); return !!(p.name && p.upiId === 'test@example'); }
+function upiInstructions(o) { if (o.method !== 'upi')
+    return ''; if (o.status === 'New')
+    return '<p class="muted">UPI details will appear after order confirmation and final GST calculation.</p>'; if (o.paymentStatus === 'Verified')
+    return '<p><b>Payment marked verified by admin (demo).</b></p>'; let p = paymentDetails(); if (!configuredUPI())
+    return '<p>UPI details not configured. Contact the store.</p>'; return `<div class="uploadbox"><h3>UPI payment details · demo only</h3><p>Final amount: <b>${rs(o.total)}</b><br>Payee: ${safe(p.name)}${p.upiId ? `<br>UPI ID: <b>${safe(p.upiId)}</b>` : ''}</p>${validQR(p.qr) ? `<img src="${p.qr}" alt="Merchant uploaded QR code" style="width:min(220px,100%);height:auto;background:white;padding:8px;border-radius:8px">` : ''}<p class="muted">Preview only. Do not send money using this demo. Payment is not automatically verified.</p><label>Demo transaction reference / UTR<input id="utr${data.orders.indexOf(o)}" value="${safe(o.utr || '')}" maxlength="64"></label><button onclick="submitUTR(${data.orders.indexOf(o)})">Submit reference</button></div>`; }
+function submitUTR(i) { let o = data.orders[i]; if (role !== 'customer' || !o || o.customer !== username || o.method !== 'upi' || o.status === 'New' || o.paymentStatus === 'Verified')
+    return; let utr = $('utr' + i).value.trim(); if (!/^[A-Za-z0-9-]{4,64}$/.test(utr))
+    return alert('Enter a valid demo transaction reference.'); o.utr = utr; o.paymentStatus = 'Pending review'; save(); render(); }
+function reviewPayment(i, ok) { if (!auth())
+    return; let o = data.orders[i]; if (!o || !o.utr || o.method !== 'upi')
+    return; o.paymentStatus = ok ? 'Verified' : 'Rejected'; save(); render(); }
+function total() { let subtotal = Object.entries(cart).reduce((a, [id, q]) => a + (data.products.find(p => p.id == id)?.price || 0) * q, 0), code = ($('coupon')?.value || '').toUpperCase().trim(), offer = data.offers.find(x => x.active && x.code === code), discount = offer ? subtotal * offer.percent / 100 : 0, shipping = subtotal >= data.freeAbove ? 0 : data.shipping; return { subtotal, discount, shipping, total: subtotal - discount + shipping, code: offer ? code : '' }; }
+function updateTotal() { let s = total(); $('totals').innerHTML = `<p>Subtotal: ${rs(s.subtotal)}<br>Offer discount: −${rs(s.discount)}<br>Shipping: ${rs(s.shipping)}</p><h2>Total: ${rs(s.total)}</h2>`; }
+async function order() {
+
+    if (role !== 'customer') {
+        alert('Please login as a customer.');
+        if (!role) go('Login');
+        return;
+    }
+
+    if (!rmDataReady) return alert('Firebase data is unavailable. Refresh and retry.');
+
+    if (!Object.keys(cart).length) {
+        return alert('Your cart is empty.');
+    }
+
+    if (!$('recipient') || !$('phone') || !$('address') || !$('method')) return;
+    const recipient = $('recipient').value.trim();
+    const phone = $('phone').value.trim();
+    const address = $('address').value.trim();
+    const method = $('method').value;
+
+    const coupon = ($('coupon')?.value || '')
+        .trim().toUpperCase();
+
+    if (!recipient || !address ||
+        !/^[6-9]\d{9}$/.test(phone)) {
+        return alert('Enter valid delivery details.');
+    }
+
+    if (!['cod', 'upi'].includes(method)) {
+        return alert('Select a valid payment method.');
+    }
+
+    let utr = '';
+    let upiTotalPaise = null;
+
+    // Mandatory UTR Validation
+
+    if (method === 'upi') {
+
+        const panel = $('rmUPIPanel');
+
+        if (!panel || !panel.dataset.totalPaise) {
+            return alert('Calculate final amount first.');
+        }
+
+        utr = ($('rmUTR')?.value || '').trim();
+
+        if (!/^\d{12}$/.test(utr)) {
+            return alert(
+                'Enter a valid 12-digit UTR number.'
+            );
+        }
+
+        upiTotalPaise = Number(
+            panel.dataset.totalPaise
+        );
+    }
+
+    if (order.pending) return;
+
+    order.pending = true;
+
+    const items = {...cart};
+
+    try {
+
+        const { functions, auth: firebaseAuth, LOCAL_MODE } =
+            await import('/js/firebase-config.js');
+
+        if (!LOCAL_MODE) {
+            throw new Error('Local testing only.');
+        }
+
+        const uid = firebaseAuth.currentUser?.uid;
+
+        if (!uid) {
+            throw new Error('Customer login required.');
+        }
+
+        const { httpsCallable } = await import(
+            'https://www.gstatic.com/firebasejs/13.4.0/firebase-functions.js'
+        );
+
+        const calculate = httpsCallable(
+            functions, 'calculateCheckout'
+        );
+
+        const price = await calculate({
+            items,
+            coupon
+        });
+
+        // UPI Amount Validation
+
+        if (
+            method === 'upi' &&
+            price.data.totalPaise !== upiTotalPaise
+        ) {
+            return alert(
+                'Amount changed. Calculate final amount again.'
+            );
+        }
+
+        if (!confirm(
+            'Final Amount: ₹' + price.data.total +
+            '\nPayment Method: ' + method.toUpperCase() +
+            '\nConfirm your order?'
+        )) return;
+
+        if (firebaseAuth.currentUser?.uid !== uid) {
+            throw new Error('Login changed. Please retry.');
+        }
+
+        const placeOrder = httpsCallable(
+            functions, 'placeOrder'
+        );
+
+        const payload = {
+            items,
+            recipient,
+            phone,
+            address,
+            method,
+            coupon,
+            utr,
+            expectedTotalPaise: price.data.totalPaise
+        };
+
+        // Duplicate Order Protection
+
+        const key = JSON.stringify({uid, payload});
+
+        if (order.retryKey !== key) {
+
+            order.retryKey = key;
+            order.requestId = crypto.randomUUID();
+
+        }
+
+        const result = await placeOrder({
+            ...payload,
+            requestId: order.requestId
+        });
+
+        order.retryKey = null;
+        order.requestId = null;
+
+        cart = {};
+
+        const paymentMessage = method === 'upi'
+            ? 'Pending Payment Verification'
+            : 'Cash on Delivery';
+
+        alert(
+            'Order Confirmed Successfully!\n\n' +
+            'Order ID: ' + rmOrderNumber({
+    id: result.data.orderId,
+    orderNumber: result.data.orderNumber
+}) +
+            '\nTotal: ₹' + result.data.total +
+            '\nPayment: ' + paymentMessage
+        );
+
+        go('Orders');
+
+        try {
+            await window.RMDb.syncProducts();
+        } catch (err) {
+            console.warn('Product refresh failed.', err);
+        }
+
+    } catch (err) {
+
+        console.error(err);
+
+        alert('Order failed: ' + err.message);
+
+    } finally {
+
+        order.pending = false;
+
+    }
+}
+function finalizeOrder(i) { if (!auth())
+    return; let o = data.orders[i]; if (o.status !== 'New')
+    return; let raw = $('gst' + i).value.trim(), gst = raw === '' ? 0 : Number(raw); if (!Number.isFinite(gst) || gst < 0 || gst > 100)
+    return alert('Enter GST percentage between 0 and 100'); let base = Math.max(0, o.subtotal - o.discount); o.gstRate = gst; o.gstAmount = Math.round(base * gst) / 100; o.total = Math.round((base + o.shipping + o.gstAmount) * 100) / 100; o.status = 'Confirmed'; o.confirmed = new Date().toISOString(); (o.events ??= []).push({ status: 'Confirmed', at: o.confirmed }); save(); render(); printOrder(i, 'combined'); }
+function status(i) { if (!auth())
+    return; let o = data.orders[i], next = $('status' + i).value; if (o.status === 'New')
+    return; if (stages.indexOf(next) < stages.indexOf(o.status)) {
+    render();
+    return;
+} if (next === 'Shipped' && (!o.courier || !o.awb)) {
+    alert('Save courier name and tracking number before marking Shipped.');
+    render();
+    return;
+} if (o.status !== next) {
+    o.status = next;
+    (o.events ??= []).push({ status: next, at: new Date().toISOString() });
+    save();
+} render(); }
+function render() { refreshHeader(); renderFooter(); let tabs = role === 'admin' ? ['Store', 'Products', 'Offers', 'Shipping', 'Payments', 'Orders', 'Branding', 'Categories', 'Website Content', 'Reports'] : ['Store', 'Checkout', 'Orders']; $('nav').innerHTML = tabs.map(x => `<button class="${page === x ? 'active' : ''}" onclick="go('${x}')">${x === 'Store' ? 'Home' : x === 'Checkout' ? 'Cart' : x === 'Orders' && role !== 'admin' ? 'My Orders' : x}</button>`).join(''); let h = ''; if (page === 'Categories') h = categoriesView();
+if (page === 'Website Content') h = contentView();
+if (page === 'Reports') h = reportsView();
+if (page === 'Store')
+    h = store(); if (page === 'Login') {
+    h = `<form class="card login-card" id="loginForm">
+
+    <h2>Welcome to RM Creation</h2>
+
+    <p class="muted">
+        Sign in to your RM Creation account.
+    </p>
+
+    <label>Email Address
+        <input id="user" type="email"
+        autocomplete="email"
+        placeholder="Enter your email" required>
+    </label>
+
+    <label>Password
+        <input id="pass" type="password"
+        autocomplete="current-password"
+        placeholder="Enter your password" required>
+    </label>
+
+    <button type="submit">Sign In</button>
+
+    <p id="loginError" role="alert"
+    style="color:#a12645;white-space:normal"></p>
+
+    <button type="button" class="secondary"
+    onclick="loginWithGoogle()">
+        Continue with Google
+    </button>
+
+    <button type="button" class="secondary"
+    onclick="createAccount()">
+        Create New Account
+    </button>
+
+    <button type="button" class="secondary"
+    onclick="forgotPassword()">
+        Forgot Password?
+    </button>
+
+</form>`;
+} if (page === 'Branding')
+    h = role === 'admin' ? `<h2>Store branding</h2><div class="card brand-upload"><h3>Official RM Creation logo</h3><p>Upload your original logo image to replace the temporary RM monogram. The header logo opens the homepage when clicked.</p>${validQR(data.brandLogo) ? `<img src="${data.brandLogo}" alt="Current logo">` : '<p class="muted">No official logo uploaded yet.</p>'}<label>Upload / replace logo<input type="file" accept="image/jpeg,image/png,image/webp" onchange="uploadBrand(this)"></label><button class="secondary" onclick="removeBrand()">Remove logo</button></div>` : '<div class="card">Admin login required.</div>'; if (page === 'Products')
+    h = role === 'admin' ? `<h2>Product Management</h2>${bulkPanel()}<div class="card"><h3>Add / Edit Product</h3><input id="pid" type="hidden"><label>Product Name<input id="pname"></label><label>Category<select id="pcat">${categoryOptions('', false)}</select></label><label>Price ₹<input id="price" type="number" min="0"></label><label>Stock<input id="stock" type="number" min="0"></label><label>Product description<textarea id="pdesc" rows="3" placeholder="Material, size, colour and other details"></textarea></label><div class="uploadbox"><label>Product photos · up to 4<input id="photoFile" type="file" accept="image/jpeg,image/png,image/webp" multiple onchange="loadPhotos(this)"></label><div id="photoCount" class="muted">0/4 photos · first photo is the cover</div><div class="preview" id="photoPreview"></div><small>Upload JPG, PNG or WebP from phone or computer. Photos are compressed and saved in Firebase.</small></div><button id="saveProductBtn" onclick="saveProduct()">Save Product</button> <button class="secondary" onclick="draftPhotos=[];render()">Clear form</button></div>` + data.products.map(p => `<div class="card row"><span class="adminitem"><span class="adminthumb">${photos(p).length ? `<img class="adminthumb" src="${photos(p)[0]}" alt="">` : art(p.category)}</span><span>${safe(p.name)} — ${rs(p.price)} — Stock ${p.stock}<br><small>${photos(p).length} photo(s)</small></span></span><span><button onclick="edit(${p.id})">Edit</button> <button class="secondary" onclick="del(${p.id})">Delete</button></span></div>`).join('') : '<div class="card">Please use Admin Login to manage products.</div>'; if (page === 'Offers')
+    h = role === 'admin' ? `<h2>Offer Management</h2><div class="card"><label>Coupon Code<input id="ocode" placeholder="FESTIVE20"></label><label>Discount Percentage<input id="percent" type="number" min="1" max="100" value="10"></label><button onclick="offer()">Add Offer</button></div>` + data.offers.map((o, i) => `<div class="card row"><span>${safe(o.code)} · ${o.percent}% off · ${o.active ? 'Active' : 'Inactive'}</span><button onclick="toggle(${i})">${o.active ? 'Disable' : 'Enable'}</button></div>`).join('') : '<div class="card">Admin login required.</div>'; if (page === 'Shipping')
+    h = role === 'admin' ? `<h2>Manual Shipping Charges</h2><div class="card"><label>Shipping Fee per Order ₹<input id="shipping" type="number" min="0" value="${data.shipping}"></label><label>Free Shipping if Subtotal ≥ ₹<input id="threshold" type="number" min="0" value="${data.freeAbove}"></label><button onclick="ship()">Save Shipping Settings</button></div>` : '<div class="card">Admin login required.</div>'; if (page === 'Payments')
+    h = role === 'admin' ? `<h2>Payment Settings</h2><div class="card">` + Object.entries({ cod: 'Cash on Delivery', upi: 'UPI / QR (manual demo)' }).map(([k, v]) => `<label><input type="checkbox" style="display:inline;width:auto" id="pay${k}" ${data.payments[k] ? 'checked' : ''}> ${v}</label><br>`).join('') + `<h3>Merchant UPI details</h3><label>Payee / account holder name<input id="payee" value="${safe(paymentDetails().name || '')}"></label><label>UPI ID<input id="upiId" placeholder="name@bank" value="${safe(paymentDetails().upiId || '')}"></label><div class="uploadbox"><label>Upload QR code<input type="file" accept="image/png,image/jpeg,image/webp" onchange="loadQR(this)"></label><div id="qrPreview">${qrPreview()}</div><button class="secondary" onclick="draftQR='';$('qrPreview').innerHTML=qrPreview()">Remove QR</button></div><button id="paymentSaveBtn" onclick="paymentSave()">Save Payment Settings</button><p class="muted">UPI details are shown to customers before order confirmation, so the total includes final GST. Card payments remain simulated. Do not collect actual payments with this demo.</p></div>` : '<div class="card">Admin login required.</div>'; if (page === 'Checkout')
+    h = '<h2>Cart & Checkout</h2><div class="card">' + (Object.entries(cart).map(([id, q]) => { let p = data.products.find(x => x.id == id); return p ? `<div class="row"><p>${safe(p.name)} × ${q} = ${rs(p.price * q)}</p><button onclick="remove(${id})">Remove</button></div>` : ''; }).join('') || '<p>Your cart is empty.</p>') + `<label>Coupon Code<input id="coupon" placeholder="WELCOME10" oninput="updateTotal()"></label><div id="totals"></div><label>Recipient name<input id="recipient" autocomplete="name"></label><label>Phone<input id="phone" type="tel" autocomplete="tel"></label><label>Delivery Address<textarea id="address" autocomplete="street-address"></textarea></label><label>Payment Method<select id="method"onchange="rmShowUPI()"><option value="">Choose</option>` + Object.entries(data.payments).filter(([k, v]) => ['cod','upi'].includes(k) && v && (k !== 'upi' || configuredUPI())).map(([k]) => `<option value="${k}">${{ cod: 'Cash on Delivery', upi: 'UPI / QR (test only)' }[k]}</option>`).join('') + `</select></label><p class="muted">Final amount is checked by Firebase before the order is confirmed. Local demo only; no real payment is collected.</p><button type="button" onclick="rmPlaceOrderV41()">Place Order (Auto Confirm)</button></div>`; if (page === 'Orders')
+    h = '<h2>Orders</h2><div id="orderRequests">Loading orders...</div>';
+
+$('view').innerHTML = h;
+
+if (page === 'Orders') {
+    showOrderRequests();
+}
+ if (page === 'Login') { $('loginForm').addEventListener('submit', event => { event.preventDefault(); login(); }); } if (page === 'Products' && role === 'admin')
+    renderPhotos(); if (page === 'Checkout')
+    updateTotal(); }
+let category = 'All', query = '', sort = 'featured';
+function setTheme(t) { document.documentElement.dataset.theme = t; try { localStorage.setItem('rm-theme', t); } catch (err) { storageWarning = 'Browser storage is unavailable. You can sign in for a demo, but changes may not be saved.'; } }
+function art(c) { let shape = c === 'Jewellery' ? `<path d="M45 30 Q100 150 155 30" fill="none" stroke="#c59445" stroke-width="5"/><circle cx="100" cy="111" r="18" fill="#e5b85e"/><circle cx="100" cy="111" r="10" fill="#fff9e9"/>` : c === 'Gifts' ? `<rect x="49" y="65" width="102" height="78" rx="6" fill="#c48678"/><rect x="42" y="57" width="116" height="19" rx="5" fill="#e8b49b"/><path d="M100 58V144M100 58C52 55 65 15 100 58C135 15 148 55 100 58" stroke="#f7e7bd" stroke-width="8" fill="none"/>` : c === 'Handicrafts' ? `<rect x="54" y="23" width="92" height="127" rx="8" fill="#ad815c"/><rect x="63" y="33" width="74" height="107" rx="3" fill="#f0e1c7"/><path d="M100 118V57M100 100Q70 100 75 70Q100 75 100 100M100 85Q130 82 125 53Q100 58 100 85" stroke="#54776a" stroke-width="5" fill="none"/>` : `<path d="M40 90Q100 25 160 90Q100 155 40 90" fill="none" stroke="#b68b55" stroke-width="3"/>${Array.from({ length: 10 }, (_, i) => `<circle cx="${100 + 60 * Math.cos(i * .628)}" cy="${90 + 35 * Math.sin(i * .628)}" r="9" fill="${['#bd9360', '#b27c91', '#60958b'][i % 3]}"/>`).join('')}`; return `<svg viewBox="0 0 200 170" aria-label="Illustrative product artwork" role="img"><circle cx="100" cy="85" r="74" fill="#ffffff60"/>${shape}</svg>`; }
+function store() { return `<section class="hero"><div><div class="eyebrow">The everyday edit · RM Creation</div><h2>Made to <em>delight.</em><br>Made for you.</h2><p>Discover jewellery, handcrafted gifts and creative essentials, all in one place.</p><button onclick="document.getElementById('collection').scrollIntoView({behavior:'smooth'})">Explore collections →</button></div><div class="hero-art">${art('Jewellery')}</div></section><div class="benefits"><div>✦ Handpicked collections</div><div>♡ Gifts for every occasion</div><div>◎ Track your orders</div></div><div class="row" id="collection"><h2>Shop by collection</h2><span class="muted">Discover your next favourite</span></div><div class="category-picker"><label for="storeCategory">Product category</label><select id="storeCategory" onchange="category=this.value;showProducts()">${categoryOptions(category, true)}</select></div><div class="shopbar"><input aria-label="Search products" placeholder="Search jewellery, gifts & more…" value="${safe(query)}" oninput="query=this.value;showProducts()"><select aria-label="Sort products" onchange="sort=this.value;showProducts()"><option value="featured" ${sort === 'featured' ? 'selected' : ''}>Featured</option><option value="low" ${sort === 'low' ? 'selected' : ''}>Price: low to high</option><option value="high" ${sort === 'high' ? 'selected' : ''}>Price: high to low</option></select></div><div class="grid" id="productGrid">${productCards()}</div>`; }
+function productCards() { let items = data.products.filter(p => (category === 'All' || p.category === category) && (p.name + ' ' + p.category).toLowerCase().includes(query.toLowerCase())); if (sort !== 'featured')
+    items.sort((a, b) => sort === 'low' ? a.price - b.price : b.price - a.price); return items.map(p => `<article class="card product"><div class="art" role="button" tabindex="0" aria-label="View ${safe(p.name)}" onclick="openProduct(${p.id})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openProduct(${p.id})}">${photos(p).length ? `<img src="${photos(p)[0]}" alt="${safe(p.name)}" loading="lazy"><small>${photos(p).length} photo(s)</small>` : art(p.category) + '<small>Sample illustration</small>'}</div><div class="info"><small class="muted">${safe(p.category)}</small><h3>${safe(p.name)}</h3><button class="detailslink" onclick="openProduct(${p.id})">View details →</button><div class="row"><span class="price">${rs(p.price)}</span><small class="stock">${p.stock ? 'In stock' : 'Sold out'}</small></div><p><button ${p.stock <= (cart[p.id] || 0) ? 'disabled' : ''} onclick="add(${p.id})">${cart[p.id] ? 'In bag: ' + cart[p.id] + ' · Add more' : 'Add to bag +'}</button></p></div></article>`).join('') || '<p>No matching products.</p>'; }
+function openProduct(id) { let p = data.products.find(x => x.id === id); if (!p)
+    return; let imgs = photos(p), d = $('detail'); d.innerHTML = `<div class="row"><small>${safe(p.category)}</small><button class="secondary" onclick="$('detail').close()">Close ×</button></div><div class="art" id="detailArt">${imgs.length ? `<img src="${imgs[0]}" alt="${safe(p.name)}">` : art(p.category) + '<small>Sample illustration</small>'}</div><div class="thumbs">${imgs.map((src, i) => `<button aria-label="Show photo ${i + 1}" onclick="$('detailArt').querySelector('img').src=this.querySelector('img').src"><img src="${src}" alt="Photo ${i + 1}"></button>`).join('')}</div><h2>${safe(p.name)}</h2><p class="description">${safe(p.description || 'Explore this item from our collection.')}</p><p class="price">${rs(p.price)}</p><button ${p.stock <= (cart[p.id] || 0) ? 'disabled' : ''} onclick="$('detail').close();add(${p.id})">Add to bag +</button>`; d.showModal(); }
+function showProducts() { $('productGrid').innerHTML = productCards(); }
+const stages = ['New', 'Confirmed', 'Packed', 'Shipped', 'Delivered'];
+function tracking(o) { return `<div class="steps">${stages.map((s, i) => `<div class="step ${i === stages.indexOf(o.status) ? 'current' : i < stages.indexOf(o.status) ? 'done' : ''}">${i < stages.indexOf(o.status) ? '✓ ' : ''}${s === 'New' ? 'Placed' : s}</div>`).join('')}</div>`; }
+async function changeOrderStatus(id, nextStatus, btn) {
+    if (!auth()) return;
+
+    let courier = '';
+    let awb = '';
+
+    if (nextStatus === 'Shipped') {
+        courier = prompt('Enter courier name:');
+
+        if (!courier?.trim()) return;
+
+        awb = prompt('Enter AWB / Tracking Number:');
+
+        if (!awb?.trim()) return;
+    }
+
+    if (!confirm('Change order status to ' + nextStatus + '?')) {
+        return;
+    }
+
+    btn.disabled = true;
+
+    try {
+        await window.RMDb.updateOrderStatus(
+            id,
+            nextStatus,
+            courier,
+            awb
+        );
+
+        await showOrderRequests();
+
+        alert('Order status updated successfully!');
+
+    } catch (err) {
+        console.error(err);
+        alert('Unable to update order: ' + err.message);
+    } finally {
+        btn.disabled = false;
+    }
+}
+async function showOrderRequests() {
+    const container = $('orderRequests');
+
+    if (!container) return;
+
+    if (!role) {
+        container.innerHTML =
+            '<p>Please login to view orders.</p>';
+        return;
+    }
+
+    const startRole = role, startUser = username;
+    try {
+        const [requests, orders] = await Promise.all([
+            window.RMDb.loadOrderRequests(),
+            window.RMDb.loadOrders()
+        ]);
+
+        if ($('orderRequests') !== container || role !== startRole || username !== startUser) return;
+
+        const confirmedIds = new Set(
+            orders.map(o => o.id)
+        );
+
+        const pending = requests.filter(r =>
+            r.status !== 'Confirmed' &&
+            !confirmedIds.has(r.id)
+        );
+
+        container.innerHTML = `
+
+            <h2>Pending Orders (${pending.length})</h2>
+
+            ${pending.map(r => `
+                <div class="card">
+
+                    <h3>Order ID: ${safe(r.id)}</h3>
+
+                    <p>Customer: ${safe(r.recipient)}</p>
+                    <p>Phone: ${safe(r.phone)}</p>
+                    <p>Address: ${safe(r.address)}</p>
+                    <p>Payment: ${safe(r.method)}</p>
+
+                    ${Object.entries(r.items || {}).map(
+                        ([id, qty]) => {
+                            const p = data.products.find(
+                                x => String(x.id) === id
+                            );
+
+                            return `<p>
+                                ${safe(p?.name || id)}
+                                × ${safe(qty)}
+                            </p>`;
+                        }
+                    ).join('')}
+
+                    <p><b>Awaiting confirmation</b></p>
+
+                    ${role === 'admin' && !r.status ? `
+                        <button
+                            data-id="${safe(r.id)}"
+                            onclick="confirmRequest(this.dataset.id, this)">
+                            Confirm Order
+                        </button>
+                    ` : ''}
+
+                </div>
+            `).join('') || '<p>No pending orders.</p>'}
+
+            <h2>Cancelled Orders (${
+    orders.filter(o => o.status === 'Cancelled').length
+})</h2>
+
+${orders.filter(o => o.status === 'Cancelled').map(o => `
+
+    <div class="card"
+         style="border-left:5px solid #dc3545">
+
+        <h3 style="color:#dc3545">
+            Order Cancelled
+        </h3>
+
+        <p>Order ID: ${safe(rmOrderNumber(o))}</p>
+
+        <p>Customer: ${safe(o.recipient)}</p>
+
+        <p>Amount: ${rs(o.total)}</p>
+
+        <p>UTR: ${safe(o.utr || '-')}</p>
+
+        <p>Payment Status:
+            <b style="color:red">
+                ${safe(o.paymentStatus)}
+            </b>
+        </p>
+
+        <p>Reason:
+            ${safe(o.cancellationReason || 'Cancelled')}
+        </p>
+
+        <p>Stock Restoration:
+            <b>
+                ${o.stockRestored ? 'Completed' : 'Pending'}
+            </b>
+        </p>
+
+    </div>
+
+`).join('') || '<p>No cancelled orders.</p>'}
+
+<h2>Confirmed Orders (${
+    orders.filter(o => o.status !== 'Cancelled').length
+})</h2>
+            ${orders.filter(o => o.status !== 'Cancelled').map(o => `
+                <div class="card">
+
+                    <div class="row">
+                        <h3 data-order-id="${safe(o.id)}">${safe(rmOrderNumber(o))}</h3>
+                        <strong>${rs(o.total)}</strong>
+                    </div>
+
+                    <p>Customer: ${safe(o.recipient)}</p>
+                    <p>Phone: ${safe(o.phone)}</p>
+                    <p>Address: ${safe(o.address)}</p>
+
+                    <h4>Products</h4>
+
+                    ${(o.lines || []).map(l => `
+                        <p>
+                            ${safe(l.name)} × ${safe(l.q)}
+                            — ${rs(l.price * l.q)}
+                        </p>
+                    `).join('')}
+
+                    <hr>
+
+                    <p>Subtotal: ${rs(o.subtotal)}</p>
+                    <p>Discount: ${rs(o.discount)}</p>
+                    <p>Shipping: ${rs(o.shipping)}</p>
+                    <p>GST: ${rs(o.gstAmount || 0)}</p>
+
+                    <h3>Total: ${rs(o.total)}</h3>
+
+                    <p>Payment Method: ${safe(o.method)}</p>
+
+                    <p>Payment Status:
+                        ${safe(o.paymentStatus)}
+                    </p>
+
+                    ${o.method === 'upi' ? `
+
+    <div class="uploadbox">
+
+        <h3>UPI Payment Verification</h3>
+
+        <p>
+            UTR Number:
+            <b>${safe(o.utr || 'Not submitted')}</b>
+        </p>
+
+        <p>
+            Payment Amount:
+            <b>${rs(o.total)}</b>
+        </p>
+
+        <p>
+            Verification Status:
+            <b style="color:${
+                o.paymentStatus === 'Verified'
+                    ? 'green'
+                    : o.paymentStatus === 'Rejected'
+                    ? 'red'
+                    : '#b8860b'
+            }">
+                ${safe(o.paymentStatus)}
+            </b>
+        </p>
+
+        ${
+            role === 'admin' &&
+            o.paymentStatus === 'Pending review' &&
+            o.status === 'Confirmed'
+            ? `
+
+            <div class="actions">
+
+                <button
+                    data-id="${safe(o.id)}"
+                    style="background:#198754;color:white"
+                    onclick="rmVerifyPayment(
+                        this.dataset.id,
+                        'Verified',
+                        this
+                    )">
+                    Approve Payment
+                </button>
+
+                <button
+                    data-id="${safe(o.id)}"
+                    style="background:#dc3545;color:white"
+                    onclick="rmVerifyPayment(
+                        this.dataset.id,
+                        'Rejected',
+                        this
+                    )">
+                    Reject Payment
+                </button>
+
+            </div>
+
+            ` : ''
+        }
+
+    </div>
+
+` : ''}
+                    ${tracking(o)}
+
+                    <p><b>Status: ${safe(o.status)}</b></p>
+
+${o.courier ? `
+    <p>Courier: ${safe(o.courier)}</p>
+    <p>Tracking Number: ${safe(o.awb)}</p>
+` : ''}
+
+${role === 'admin' ? `
+
+    ${o.status === 'Confirmed' &&
+    (o.method !== 'upi' ||
+     o.paymentStatus === 'Verified') ? `
+        <button data-id="${safe(o.id)}"
+            onclick="changeOrderStatus(this.dataset.id, 'Packed', this)">
+            Mark as Packed
+        </button>
+    ` : ''}
+
+    ${o.status === 'Packed' &&
+    (o.method !== 'upi' ||
+     o.paymentStatus === 'Verified') ? `
+        <button data-id="${safe(o.id)}"
+            onclick="changeOrderStatus(this.dataset.id, 'Shipped', this)">
+            Mark as Shipped
+        </button>
+    ` : ''}
+
+    ${o.status === 'Shipped' ? `
+        <button data-id="${safe(o.id)}"
+            onclick="changeOrderStatus(this.dataset.id, 'Delivered', this)">
+            Mark as Delivered
+        </button>
+    ` : ''}
+
+` : ''}
+
+                </div>
+            `).join('') || '<p>No confirmed orders.</p>'}
+        `;
+
+    } catch (err) {
+        console.error(err);
+        container.textContent =
+            'Unable to load orders: ' + err.message;
+    }
+}
+function ordersView() { return '<h2>' + (role === 'admin' ? 'Manage orders' : 'My orders & tracking') + '</h2>' + (role ? data.orders.filter(o => role === 'admin' || o.customer === username).map(o => { let i = data.orders.indexOf(o); return `<div class="card"><div class="row"><h3 data-order-id="${safe(o.id)}">${safe(rmOrderNumber(o))}</h3><h3>${safe(o.id)}</h3><strong>${rs(o.total)}</strong></div><p>${safe(o.recipient || o.customer)} · ${safe(o.address)} · ${safe(o.phone || '')}</p><p>Payment: ${safe(o.method)} · Shipping: ${rs(o.shipping)} · Discount: ${rs(o.discount)} · GST: ${rs(o.gstAmount || 0)}</p>${tracking(o)}${role === 'admin' && o.method === 'upi' ? `<p>UPI payment status: <b>${safe(o.paymentStatus || 'Awaiting reference')}</b>${o.utr ? ` · Reference: ${safe(o.utr)}` : ''}</p>${o.utr && o.paymentStatus === 'Pending review' ? `<div class="actions"><button onclick="reviewPayment(${i},true)">Mark verified (demo)</button><button class="secondary" onclick="reviewPayment(${i},false)">Reject reference</button></div>` : ''}` : role === 'customer' ? upiInstructions(o) : ''}${o.awb ? `<p>Courier: ${safe(o.courier)} · Tracking ID: <b>${safe(o.awb)}</b></p>` : ''}<p class="muted">${(o.events || []).map(e => `${safe(e.status)} · ${new Date(e.at).toLocaleString('en-IN')}`).join('<br>')}</p>${role === 'admin' ? (o.status === 'New' ? `<h3>Finalize order & invoice</h3><label>GST rate (%) — optional<input id="gst${i}" type="number" min="0" max="100" step="0.01" placeholder="0"></label><p class="muted">Demo GST is added to discounted product subtotal, excluding shipping. Confirming updates customer tracking and opens A4 print / Save as PDF.</p><button onclick="finalizeOrder(${i})">Confirm order & print PDF</button>` : `<div class="actions"><button onclick="printOrder(${i},'combined')">Reprint A4 bill + label / Save PDF</button></div><label>Order status<select id="status${i}" onchange="status(${i})">${stages.slice(Math.max(1, stages.indexOf(o.status))).map(x => `<option ${o.status === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label><div class="row"><label>Courier<input id="courier${i}" value="${safe(o.courier || '')}"></label><label>Tracking / AWB number<input id="awb${i}" value="${safe(o.awb || '')}"></label><button onclick="saveTracking(${i})">Save tracking</button></div>`) : `<p><b>Latest update: ${safe(o.status)}</b></p>${o.status === 'New' ? '<p>Amount is provisional until confirmation. Applicable GST may be added by admin.</p>' : `<button onclick="printOrder(${i},'bill')">Print confirmed bill</button>`}`}</div>`; }).join('') || '<div class="card">No orders yet.</div>' : '<div class="card">Please log in to see orders.</div>'); }
+function saveTracking(i) { if (!auth())
+    return; let o = data.orders[i]; o.courier = $('courier' + i).value.trim(); o.awb = $('awb' + i).value.trim(); save(); render(); }
+function printOrder(i, type) { let o = data.orders[i]; if (!o || o.status === 'New' || !(role === 'admin' || (role === 'customer' && o.customer === username && type === 'bill')))
+    return; let address = `<b>${safe(o.recipient || o.customer)}</b><br>${safe(o.address).replace(/\n/g, '<br>')}<br>Mobile: ${safe(o.phone || '')}`; let bill = `<section class="bill-part"><div class="paper-heading"><div><h1>RM Creation</h1><small>Jewellery · Handicrafts · Gifts</small></div><div><b>ORDER BILL</b><br>Customer copy</div></div><p>Order: ${safe(o.id)} · ${new Date(o.confirmed || o.created || Date.now()).toLocaleDateString('en-IN',{timeZone:'Asia/Kolkata'})}</p><p>${address}</p><table><thead><tr><th>Product</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></thead><tbody>${(o.lines || []).map(l => `<tr><td>${safe(l.name)}</td><td>${safe(l.q)}</td><td>${rs(l.price)}</td><td>${rs(l.q * l.price)}</td></tr>`).join('')}</tbody></table><div class="paper-totals">Subtotal: ${rs(o.subtotal)}<br>Discount: −${rs(o.discount)}<br>Shipping: ${rs(o.shipping)}<br>GST (${o.gstRate || 0}%): ${rs(o.gstAmount || 0)}<br><strong>Total: ${rs(o.total)}</strong></div><p>Payment: ${safe(o.method)}${o.method === 'upi' ? ' · ' + safe(o.paymentStatus || 'Awaiting reference') : ''} · Status: ${safe(o.status)}</p><small>Demo bill — not a statutory GST tax invoice or payment receipt.</small></section>`; let label = `<section class="label-part"><div class="paper-heading"><h1>RM Creation</h1><b>SHIPPING LABEL</b></div><h2>SHIP TO</h2><p class="delivery-address">${address}</p><p>Order: <b>${safe(o.id)}</b> · Items: ${(o.lines || []).reduce((n, l) => n + Number(l.q || 0), 0)}<br>Courier: ${safe(o.courier || 'Not assigned')}<br>Tracking / AWB: ${safe(o.awb || 'Not assigned')}<br>Payment: ${safe(o.method)}${o.method === 'cod' ? '<br><b>COD collect: ' + rs(o.total) + '</b>' : ''}</p><small>Sender: RM Creation — seller address to be configured. Demo label; not a carrier-issued label.</small></section>`; $('receipt').innerHTML = bill + (type === 'combined' ? '<div class="cut-line">✂ &nbsp; CUT HERE</div>' + label : ''); window.print(); }
+// Firebase, not cross-tab localStorage, is the source of catalog and order data.
+
+// Category management and editable website footer.
+function categoryList() {
+    return [...new Set([...(data.categories || []), ...data.products.map(p => p.category)])];
+}
+function categoryOptions(selected, all) {
+    return (all ? '<option value="All">All categories</option>' : '<option value="">Select category</option>') + categoryList().map(c => `<option value="${safe(c)}" ${c === selected ? 'selected' : ''}>${safe(c)}</option>`).join('');
+}
+function commitSettings(next) {
+    const previous = data;
+    data = next;
+    try { save(); return true; } catch (e) { data = previous; alert('Unable to save changes. Browser storage may be full.'); return false; }
+}
+async function addCategory(name) {
+    if (!auth()) return false;
+
+    name = String(name || '').trim();
+
+    if (!name || name.length > 80 ||
+        name.toLowerCase() === 'all') {
+        alert('Enter a valid category name.');
+        return false;
+    }
+
+    if (categoryList().some(
+        c => c.toLowerCase() === name.toLowerCase()
+    )) {
+        alert('Category already exists.');
+        return false;
+    }
+
+    const categories = [...categoryList(), name];
+
+    try {
+        await window.RMDb.saveCategories(categories);
+
+        data.categories = categories;
+
+        render();
+
+        alert('Category saved successfully in Firebase!');
+
+        return true;
+
+    } catch (err) {
+        console.error(err);
+        alert('Unable to save category.');
+        return false;
+    }
+}
+function categoriesView() {
+    if (role !== 'admin') return '<div class="card">Admin login required.</div>';
+    return `<h2>Category Management</h2><form class="card" onsubmit="event.preventDefault();addCategory($('newCategory').value)"><label>New category<input id="newCategory" maxlength="80" required placeholder="e.g. Resin Art"></label><button type="submit">Add Category</button></form><div class="card"><h3>Existing categories</h3>${categoryList().map((c,i)=>`<div class="category-admin-row"><div><strong>${safe(c)}</strong><small class="muted">${data.products.filter(p=>p.category===c).length} products</small></div><div class="actions"><button onclick="renameCategory(${i})">Rename</button><button class="secondary" onclick="deleteCategory(${i})">Delete</button></div></div>`).join('') || '<p>No categories yet.</p>'}</div>`;
+}
+async function renameCategory(i) {
+    if (!auth()) return;
+
+    const list = categoryList();
+    const old = list[i];
+
+    if (!old) return;
+
+    const input = prompt('Rename category', old);
+
+    if (input === null) return;
+
+    const name = input.trim();
+
+    if (name === old) return;
+
+    if (!name || name.length > 80 ||
+        name.toLowerCase() === 'all' ||
+        list.some(c => c !== old &&
+            c.toLowerCase() === name.toLowerCase())) {
+
+        return alert('Enter a unique category name.');
+    }
+
+    const categories = list.map(
+        c => c === old ? name : c
+    );
+
+    try {
+        await window.RMDb.renameCategory(
+            old, name, categories
+        );
+
+        data.categories = categories;
+
+        data.products = data.products.map(
+            p => p.category === old
+                ? {...p, category: name}
+                : p
+        );
+
+        if (category === old) category = name;
+
+        render();
+
+        alert('Category renamed successfully!');
+
+    } catch (err) {
+        console.error(err);
+        alert('Unable to rename category.');
+    }
+}
+async function deleteCategory(i) {
+    if (!auth()) return;
+
+    const list = categoryList();
+    const name = list[i];
+
+    if (!name) return;
+
+    if (data.products.some(p => p.category === name)) {
+        return alert(
+            'Move products to another category before deleting.'
+        );
+    }
+
+    if (!confirm('Delete category ' + name + '?')) {
+        return;
+    }
+
+    const categories = list.filter(c => c !== name);
+
+    try {
+        await window.RMDb.saveCategories(categories);
+
+        data.categories = categories;
+
+        if (category === name) {
+            category = 'All';
+        }
+
+        render();
+
+        alert('Category deleted successfully!');
+
+    } catch (err) {
+        console.error(err);
+        alert('Unable to delete category.');
+    }
+}
+const contentFields = {about:'About Us', vision:'Our Vision', mission:'Our Mission', contact:'Contact Us', email:'Email', phone:'Phone / WhatsApp', address:'Business Address', hours:'Business Hours', instagram:'Instagram URL', facebook:'Facebook URL'};
+const defaultContent = {about:'RM Creation brings together jewellery, handcrafted gifts and creative essentials.',vision:'To make thoughtful, creative products accessible to everyone.',mission:'To help customers discover meaningful gifts and creative essentials.',contact:'For product and order enquiries, contact RM Creation.'};
+function websiteContent(){return {...defaultContent,...(data.websiteContent||{})};}
+function contentView(){
+    if(role!=='admin')return '<div class="card">Admin login required.</div>';
+    const content=websiteContent();
+    return `<h2>Website Content Settings</h2><form class="card content-editor" onsubmit="event.preventDefault();saveWebsiteContent()"><p class="muted">Edit the information displayed at the bottom of the website. Leave optional details blank to hide them.</p>${Object.entries(contentFields).map(([k,label])=>`<label>${label}${['about','vision','mission','contact','address'].includes(k)?`<textarea id="content_${k}" rows="3" maxlength="3000">${safe(content[k]||'')}</textarea>`:`<input id="content_${k}" ${k==='email'?'type="email"':['instagram','facebook'].includes(k)?'type="url"':''} maxlength="250" value="${safe(content[k]||'')}">`}</label>`).join('')}<button type="submit">Save Website Content</button></form>`;
+}
+async function saveWebsiteContent(){
+    if(!auth())return;
+    const next=Object.fromEntries(Object.keys(contentFields).map(k=>[k,$('content_'+k).value.trim()]));
+    for(const k of ['instagram','facebook'])if(next[k]&&!/^https?:\/\//i.test(next[k]))return alert('Use an http:// or https:// social media URL.');
+    try { await window.RMDb.saveWebsiteContent(next); data.websiteContent=next; render(); alert('Website content saved in Firebase.'); } catch(e) { alert('Unable to save website content: '+e.message); }
+}
+function renderFooter(){
+    const c=websiteContent(), block=(k)=>c[k]?`<section><h3>${contentFields[k]}</h3><p>${safe(c[k])}</p></section>`:'';
+    const socials=['instagram','facebook'].filter(k=>/^https?:\/\//i.test(c[k]||'')).map(k=>`<a href="${safe(c[k])}" target="_blank" rel="noopener noreferrer">${k==='instagram'?'Instagram':'Facebook'}</a>`).join('');
+    document.querySelector('footer').innerHTML=`<div class="footer-content"><div class="footer-brand"><strong>RM Creation</strong><span>Jewellery · Gifts · Creative essentials</span></div><div class="footer-grid">${block('about')}${block('vision')}${block('mission')}<section><h3>Contact Us</h3>${c.contact?`<p>${safe(c.contact)}</p>`:''}${['email','phone','address','hours'].filter(k=>c[k]).map(k=>`<p><b>${contentFields[k]}:</b> ${safe(c[k])}</p>`).join('')}<div class="footer-socials">${socials}</div></section></div><div class="footer-bottom">© ${new Date().getFullYear()} RM Creation · Client Presentation Demo</div></div>`;
+}
+
+
+
+// Bulk product import: CSV with quoted fields and UTF-8 support.
+function bulkPanel() {
+    return `<div class="card"><h3>Bulk Product Upload</h3><p class="muted">Download the sample CSV, edit it in Excel, and save as CSV UTF-8. Categories must already exist in the Categories tab. Photos can be added later using Edit Product.</p><div class="actions"><button class="secondary" onclick="downloadBulkSample()">Download Sample CSV</button></div><label>Choose CSV file<input id="bulkFile" type="file" accept=".csv,text/csv"></label><button onclick="importBulkProducts()">Upload Products</button><p id="bulkResult" role="status" style="white-space:pre-wrap"></p></div>`;
+}
+function downloadBulkSample() {
+    if (!auth()) return;
+    const quote = s => '"' + String(s).replace(/"/g, '""') + '"';
+    const rows = [['name','category','price','stock','description'], ...categoryList().slice(0,4).map((c,i)=>['Sample Product '+(i+1),c,199+i*100,10,'Replace with your product description'])];
+    const url = URL.createObjectURL(new Blob(['\uFEFF'+rows.map(r=>r.map(quote).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+    const a=document.createElement('a'); a.href=url; a.download='sample-products.csv'; a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+function parseBulkCSV(text) {
+    text=text.replace(/^\uFEFF/,''); const rows=[]; let row=[], cell='', quoted=false, closed=false;
+    for(let i=0;i<text.length;i++) {
+        const c=text[i];
+        if(quoted){ if(c==='"'){if(text[i+1]==='"'){cell+='"';i++;}else{quoted=false;closed=true;}}else cell+=c; continue; }
+        if(c===','||c==='\n'||c==='\r'){row.push(cell);cell='';closed=false;if(c!==','){rows.push(row);row=[];if(c==='\r'&&text[i+1]==='\n')i++;}continue;}
+        if(closed)throw Error('Unexpected text after a quoted field.');
+        if(c==='"'){if(cell)throw Error('Invalid quotation mark.');quoted=true;}else cell+=c;
+    }
+    if(quoted)throw Error('Unclosed quoted field.');row.push(cell);rows.push(row);return rows.filter(r=>r.some(c=>c.trim()));
+}
+async function importBulkProducts() {
+    if(!auth())return; const file=$('bulkFile').files[0], output=$('bulkResult');
+    if(!file)return alert('Choose a CSV file first.');
+    if(!/\.csv$/i.test(file.name)||file.size>2000000)return alert('Choose a CSV file up to 2 MB.');
+    try {
+        const rows=parseBulkCSV(await file.text());if(role!=='admin'||page!=='Products'||$('bulkResult')!==output)return;
+        const headers=(rows.shift()||[]).map(x=>x.trim().toLowerCase());const required=['name','category','price','stock','description'];
+        if(headers.length!==5||required.some(k=>!headers.includes(k)))throw Error('Use the five columns from the sample CSV: '+required.join(', '));
+        if(!rows.length||rows.length>400)throw Error('Include 1–400 products per upload.');
+        const cats=categoryList(), errors=[], products=[];let id=Math.max(Date.now(),...data.products.map(p=>Number(p.id)||0))+1;
+        const seen=new Set(data.products.map(p=>JSON.stringify([p.name.trim().toLowerCase(),p.category.toLowerCase()])));
+        rows.forEach((r,i)=>{const get=k=>(r[headers.indexOf(k)]||'').trim();const name=get('name'), cat=cats.find(c=>c.toLowerCase()===get('category').toLowerCase()), price=Number(get('price')), stock=Number(get('stock'));const key=JSON.stringify([name.toLowerCase(),(cat||'').toLowerCase()]);let err='';
+            if(r.length!==5)err='Expected five columns';else if(!name)err='Missing product name';else if(!cat)err='Unknown category: '+get('category');else if(!get('price')||!Number.isFinite(price)||price<0)err='Invalid price';else if(!get('stock')||!Number.isSafeInteger(stock)||stock<0)err='Invalid stock';else if(seen.has(key))err='Duplicate product name and category';
+            if(err)errors.push('Record '+(i+2)+': '+err);else{seen.add(key);products.push({id:id++,name,category:cat,price,stock,description:get('description'),photos:[]});}
+        });
+        if(errors.length)throw Error('No products imported. Correct these errors and retry:\n'+errors.slice(0,30).join('\n')+(errors.length>30?'\nMore errors exist.':''));
+        if(!confirm('Add '+products.length+' new products? Existing products will not be changed.'))return;
+        await window.RMDb.bulkSaveProducts(products);
+
+data.products = [...data.products, ...products];
+
+draftPhotos = [];
+render();
+
+$('bulkResult').textContent =
+    products.length + ' products uploaded to Firebase successfully.';
+    }
+     catch(e){output.textContent=e.message;}
+}
+
+setTheme('plum');
+if (storageWarning) { const warning = document.createElement('p'); warning.className = 'note'; warning.setAttribute('role','status'); warning.textContent = storageWarning; $('view').before(warning); }
+render();
+// RM Creation V4.1 - Order Confirmation
+
+window.rmPlaceOrderV41 = order;
+
+async function confirmRequest(id, btn) {
+
+    if (role !== 'admin') {
+        return alert('Admin login required.');
+    }
+
+    if (btn.disabled) return;
+
+    btn.disabled = true;
+
+    try {
+
+        const { LOCAL_MODE } =
+            await import('/js/firebase-config.js');
+
+        if (!LOCAL_MODE) {
+            throw new Error('Local testing only.');
+        }
+
+        const requests =
+            await window.RMDb.loadOrderRequests();
+
+        const request = requests.find(
+            r => r.id === id
+        );
+
+        if (!request) {
+            throw new Error('Order request not found.');
+        }
+
+        if (request.method !== 'cod') {
+            throw new Error('Only COD testing is allowed.');
+        }
+
+        if (!confirm('Confirm this COD order?')) {
+            return;
+        }
+
+        await window.RMDb.confirmOrder(id, 0);
+
+        alert('Order Confirmed Successfully!');
+
+        await window.RMDb.syncProducts();
+
+        await showOrderRequests();
+
+    } catch (err) {
+
+        console.error(err);
+
+        alert('Order confirmation failed: ' + err.message);
+
+    } finally {
+
+        btn.disabled = false;
+
+    }
+}
+// RM Creation - UPI Checkout
+
+function rmShowUPI() {
+
+    $('rmUPIPanel')?.remove();
+
+    if ($('method')?.value !== 'upi') return;
+    if (!configuredUPI()) return alert('Configure demo UPI settings first.');
+
+    const p = paymentDetails();
+
+    const panel = document.createElement('div');
+
+    panel.id = 'rmUPIPanel';
+    panel.className = 'card';
+
+    panel.innerHTML = `
+        <h3>UPI Payment</h3>
+
+        <p style="color:#c0392b">
+            Local Testing Only - Do not send real money.
+        </p>
+
+        <p>Payee: <b>${safe(p.name)}</b></p>
+
+        <p>UPI ID: <b>${safe(p.upiId)}</b></p>
+        ${validQR(p.qr) &&
+  p.upiId === 'test@example' &&
+  ['localhost', '127.0.0.1'].includes(location.hostname) ? `
+
+    <div style="text-align:center;padding:15px">
+
+        <h3>Demo QR Code</h3>
+
+        <img
+            src="${p.qr}"
+            alt="RM Creation Demo QR"
+            style="
+                width:220px;
+                max-width:100%;
+                background:white;
+                padding:10px;
+                border-radius:12px;
+            "
+        >
+
+        <p>Admin-uploaded QR: contents are not verified. Do not scan or pay.</p>
+
+    </div>
+
+` : '<p>Demo QR Code not available.</p>'}
+
+        <button type="button" onclick="rmCalculateUPI()">
+            Calculate Final Amount
+        </button>
+
+        <h2 id="rmUPIAmount"></h2>
+
+        <label>
+            UTR / Transaction Reference Number *
+
+            <input
+                id="rmUTR"
+                type="text"
+                inputmode="numeric"
+                maxlength="12"
+                minlength="12"
+                pattern="[0-9]{12}"
+                placeholder="Enter 12-digit UTR"
+                required
+                disabled
+                oninput="this.value=this.value.replace(/[^0-9]/g,'')"
+            >
+        </label>
+
+        <small>
+            UTR number is mandatory for UPI orders.
+            Payment is subject to admin verification.
+        </small>
+    `;
+
+    $('method').parentElement.after(panel);
+
+    $('coupon').addEventListener('input', () => {
+
+        if ($('rmUPIPanel') !== panel) return;
+
+        delete panel.dataset.totalPaise;
+
+        $('rmUPIAmount').textContent = '';
+        $('rmUTR').value = '';
+        $('rmUTR').disabled = true;
+
+    });
+}
+
+
+async function rmCalculateUPI() {
+
+    const panel = $('rmUPIPanel');
+
+    if (!panel) return;
+    delete panel.dataset.totalPaise;
+    $('rmUTR').value = '';
+    $('rmUTR').disabled = true;
+    $('rmUPIAmount').textContent = '';
+    const button = panel.querySelector('button');
+    if (button) button.disabled = true;
+
+    try {
+
+        const { functions, LOCAL_MODE } =
+            await import('/js/firebase-config.js');
+
+        if (!LOCAL_MODE) {
+            throw new Error('Local testing only.');
+        }
+
+        const { httpsCallable } = await import(
+            'https://www.gstatic.com/firebasejs/13.4.0/firebase-functions.js'
+        );
+
+        const calculate = httpsCallable(
+            functions, 'calculateCheckout'
+        );
+
+        const items = {...cart};
+
+        const coupon = ($('coupon')?.value || '')
+            .trim().toUpperCase();
+
+        const result = await calculate({
+            items,
+            coupon
+        });
+
+        if ($('rmUPIPanel') !== panel) return;
+
+        if (
+            coupon !== ($('coupon')?.value || '')
+                .trim().toUpperCase() ||
+            JSON.stringify(items) !== JSON.stringify(cart)
+        ) return;
+
+        panel.dataset.totalPaise =
+            result.data.totalPaise;
+
+        $('rmUPIAmount').textContent =
+            'Payable Amount: ₹' + result.data.total;
+
+        $('rmUTR').disabled = false;
+
+        $('rmUTR').focus();
+
+    } catch (err) {
+
+        alert(err.message);
+
+    } finally { if (button) button.disabled = false; }
+}
+// RM Creation - Payment Verification
+
+async function rmVerifyPayment(id, decision, btn) {
+
+    if (role !== 'admin') {
+        return alert('Admin access required.');
+    }
+
+    if (btn.disabled) return;
+
+    const message = decision === 'Verified'
+        ? 'Approve this TEST payment?'
+        : 'Reject this TEST payment?';
+
+    if (!confirm(message)) return;
+
+    btn.disabled = true;
+
+    try {
+
+        const result =
+            await window.RMDb.verifyUPIPayment(
+                id,
+                decision
+            );
+
+        alert(
+            'Payment Status: ' +
+            result.paymentStatus
+        );
+
+        await showOrderRequests();
+
+    } catch (err) {
+
+        console.error(err);
+
+        alert(
+            'Payment verification failed: ' +
+            err.message
+        );
+
+    } finally {
+
+        btn.disabled = false;
+
+    }
+}
+
+ // RM CREATION - FINAL V5.0 UPGRADE
+
+(() => {
+
+    const oldOrders = showOrderRequests;
+    const oldRender = render;
+
+    let orderVersion = 0;
+    let reportVersion = 0;
+
+    // SECURE FIREBASE ORDER ACCESS
+
+    async function getOrders(adminOnly = false) {
+
+        const {
+            auth: fbAuth,
+            ADMIN_UID,
+            LOCAL_MODE
+        } = await import('/js/firebase-config.js');
+
+        const uid = fbAuth.currentUser?.uid;
+
+        if (!LOCAL_MODE || !uid) {
+            throw new Error('Local login required.');
+        }
+
+        const admin =
+            uid === ADMIN_UID && role === 'admin';
+
+        if (adminOnly && !admin) {
+            throw new Error('Admin access required.');
+        }
+
+        const orders =
+            await window.RMDb.loadOrders();
+
+        if (fbAuth.currentUser?.uid !== uid) {
+            throw new Error('Login changed. Please retry.');
+        }
+
+        return admin
+            ? orders
+            : orders.filter(o => o.customerUid === uid);
+    }
+
+    // BILL ELIGIBILITY
+
+    function canPrint(o) {
+
+        return [
+            'Confirmed',
+            'Packed',
+            'Shipped',
+            'Delivered'
+        ].includes(o.status)
+
+        && (
+            o.method === 'cod' ||
+
+            (
+                o.method === 'upi' &&
+                o.paymentStatus === 'Verified'
+            )
+        );
+    }
+
+    // TEMPORARY FIREBASE DATA CONNECTION
+
+    function withOrders(orders, task) {
+
+        const previous = data.orders;
+
+        data.orders = orders.map(o => ({
+        ...o,
+        id: rmOrderNumber(o)
+        }));
+
+        try {
+            return task();
+        } finally {
+            data.orders = previous;
+        }
+    }
+
+    // BUTTON GENERATOR
+
+    function addButton(parent, label, action) {
+
+        const btn = document.createElement('button');
+
+        btn.type = 'button';
+        btn.textContent = label;
+
+        btn.onclick = async () => {
+
+            btn.disabled = true;
+
+            try {
+                await action();
+            } catch (e) {
+                alert(e.message);
+            } finally {
+                btn.disabled = false;
+            }
+        };
+
+        parent.append(btn);
+    }
+
+    // CUSTOMER BILL AND ADMIN SHIPPING LABEL
+
+    async function printFirebaseOrder(id, type) {
+
+        const orders = await getOrders(
+            type === 'combined'
+        );
+
+        const o = orders.find(x => x.id === id);
+
+        if (!o || !canPrint(o)) {
+
+            throw new Error(
+                'Bill unavailable: check order and payment status.'
+            );
+        }
+
+        withOrders(
+            [{ ...o, customer: username }],
+            () => {
+                printOrder(0, type);
+            }
+        );
+    }
+
+    // ADVANCED ORDER MANAGEMENT
+
+    showOrderRequests = async function () {
+
+        const version = ++orderVersion;
+
+        const container = $('orderRequests');
+
+        await oldOrders();
+
+        if (
+            !container ||
+            !role ||
+            version !== orderVersion ||
+            $('orderRequests') !== container
+        ) return;
+
+        try {
+
+            const orders = await getOrders();
+
+            if (
+                version !== orderVersion ||
+                $('orderRequests') !== container
+            ) return;
+
+            const byId = new Map(
+                orders.map(o => [o.id, o])
+            );
+
+            for (
+                const heading of
+                container.querySelectorAll('.card h3')
+            ) {
+
+                const o = byId.get(
+                    heading.dataset.orderId ||
+                    heading.textContent.trim()
+                );
+
+                const card = heading.closest('.card');
+
+                if (
+                    !o ||
+                    !card ||
+                    card.querySelector('.rm-final-tools')
+                ) continue;
+
+                const tools =
+                    document.createElement('div');
+
+                tools.className =
+                    'rm-final-tools uploadbox';
+
+                if (canPrint(o)) {
+
+                    addButton(
+                        tools,
+                        'Print Bill / Save PDF',
+                        () => printFirebaseOrder(
+                            o.id, 'bill'
+                        )
+                    );
+
+                    if (role === 'admin') {
+
+                        addButton(
+                            tools,
+                            'A4 Bill + Shipping Label',
+                            () => printFirebaseOrder(
+                                o.id, 'combined'
+                            )
+                        );
+                    }
+
+                } else if (o.method === 'upi') {
+
+                    tools.innerHTML = `
+                        <p>
+                            Bill available after
+                            payment verification.
+                        </p>
+                    `;
+                }
+
+                // ORDER ACTIVITY HISTORY
+
+                const history =
+                    document.createElement('div');
+
+                history.innerHTML =
+                    '<h4>Order Activity</h4>' +
+
+                    (o.events || []).map(e => `
+
+                        <p>
+                            ${safe(e.status)}
+                            —
+                            ${safe(
+                                new Date(e.at)
+                                .toLocaleString(
+                                    'en-IN',
+                                    {
+                                        timeZone:
+                                        'Asia/Kolkata'
+                                    }
+                                )
+                            )}
+                        </p>
+
+                    `).join('');
+
+                tools.append(history);
+                card.append(tools);
+            }
+
+        } catch (e) {
+
+            if (
+                version === orderVersion &&
+                $('orderRequests') === container
+            ) {
+
+                const note =
+                    document.createElement('p');
+
+                note.textContent =
+                    'Bill / tracking tools: ' +
+                    e.message;
+
+                container.append(note);
+            }
+        }
+    };
+
+    // FIREBASE MONTHLY EXCEL REPORT
+
+    window.downloadMonthlyReport = async function () {
+
+        try {
+
+            const month = reportMonth;
+
+            const orders = await getOrders(true);
+
+            const report = withOrders(
+                orders,
+                () => reportData(month)
+            );
+
+            const url = URL.createObjectURL(
+                reportXlsx(report.sheets)
+            );
+
+            const a = document.createElement('a');
+
+            a.href = url;
+
+            a.download =
+                'RM-Creation-Sales-' +
+                month +
+                '.xlsx';
+
+            document.body.append(a);
+
+            a.click();
+            a.remove();
+
+            setTimeout(
+                () => URL.revokeObjectURL(url),
+                1000
+            );
+
+        } catch (e) {
+
+            alert(e.message);
+        }
+    };
+
+    // MONTHLY PDF SALES REPORT
+
+    async function printSalesReport() {
+
+        const month = reportMonth;
+
+        const orders = await getOrders(true);
+
+        const report = withOrders(
+            orders,
+            () => reportData(month)
+        );
+
+        const table = rows =>
+
+            '<table>' +
+
+            rows.map((row, i) =>
+
+                '<tr>' +
+
+                row.map(v => {
+
+                    const tag = i === 0
+                        ? 'th'
+                        : 'td';
+
+                    return '<' + tag + '>' +
+                        safe(v) +
+                        '</' + tag + '>';
+
+                }).join('') +
+
+                '</tr>'
+
+            ).join('') +
+
+            '</table>';
+
+        $('receipt').innerHTML = `
+
+            <section class="bill-part">
+
+                <h1>RM Creation</h1>
+
+                <h2>
+                    Monthly Sales Report
+                    — ${safe(month)}
+                </h2>
+
+                <p>
+                    Local demo. Confirmed order
+                    value is not cash received.
+                </p>
+
+                ${table(report.sheets[0][1])}
+
+                <h2>Category Sales</h2>
+
+                ${table(report.sheets[1][1])}
+
+                <h2>Product Sales</h2>
+
+                ${table(report.sheets[2][1])}
+
+            </section>
+
+        `;
+
+        window.print();
+    }
+
+    // ADVANCED FIREBASE SALES DASHBOARD
+
+    render = function () {
+
+        const version = ++reportVersion;
+
+        oldRender();
+
+        if (
+            page !== 'Reports' ||
+            role !== 'admin'
+        ) return;
+
+        const view = $('view');
+
+        view.innerHTML = `
+            <div class="card">
+                Loading Firebase reports...
+            </div>
+        `;
+
+        getOrders(true).then(orders => {
+
+            if (
+                version !== reportVersion ||
+                page !== 'Reports' ||
+                role !== 'admin' ||
+                $('view') !== view
+            ) return;
+
+            view.innerHTML = withOrders(
+                orders,
+                () => reportsView()
+            ).replace(
+
+                'Data is from this browser only.',
+
+                'Data is loaded from Firebase (local demo).'
+            );
+
+            const selected = orders.filter(o =>
+
+                reportDay(o.created)
+                .startsWith(reportMonth + '-')
+            );
+
+            const summary =
+                document.createElement('div');
+
+            summary.className = 'card';
+
+            summary.innerHTML = `
+
+                <h3>
+                    Order & Payment Dashboard
+                </h3>
+
+                <p>
+                    Cancelled Orders:
+                    ${
+                        selected.filter(o =>
+                            o.status === 'Cancelled'
+                        ).length
+                    }
+                </p>
+
+                <p>
+                    UPI Awaiting Verification:
+                    ${
+                        selected.filter(o =>
+                            o.method === 'upi' &&
+                            o.paymentStatus ===
+                            'Pending review'
+                        ).length
+                    }
+                </p>
+
+                <p>
+                    UPI Marked Verified (Demo):
+                    ${
+                        rs(
+                            selected.filter(o =>
+                                o.method === 'upi' &&
+                                o.paymentStatus ===
+                                'Verified'
+                            ).reduce(
+                                (sum, o) =>
+                                    sum + Number(o.total || 0),
+                                0
+                            )
+                        )
+                    }
+                </p>
+
+            `;
+
+            addButton(
+                summary,
+                'Download PDF / Print Report',
+                printSalesReport
+            );
+
+            view.prepend(summary);
+
+        }).catch(e => {
+
+            if (
+                version === reportVersion &&
+                page === 'Reports'
+            ) {
+
+                view.textContent =
+                    'Unable to load Firebase reports: ' +
+                    e.message;
+            }
+        });
+    };
+
+    window.addEventListener(
+        'afterprint',
+        () => $('receipt')?.replaceChildren()
+    );
+
+})();
+    // RM Creation - Display Order Number
+
+function rmOrderNumber(o) {
+
+    if (o.orderNumber) {
+        return o.orderNumber;
+    }
+
+    return 'RM-OLD-' +
+        String(o.id || '')
+            .slice(-12)
+            .toUpperCase();
+}

@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RM Creation | Discover your favourites</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div class="topline">
+ ✦   Thoughtfully crafted · Discover something beautiful   ✦
+</div>
+<header>
+ <button aria-label="RM Creation homepage" class="brand-home" onclick="home()" type="button">
+  <span class="brand-mark" id="brandMark">
+   <b>
+    R
+    <i>
+     M
+    </i>
+   </b>
+  </span>
+  <span>
+   <span class="brand-name">
+    RM Creation
+   </span>
+   <span class="brand-sub">
+    Jewellery · Gifts · Creative essentials
+   </span>
+  </span>
+ </button>
+ <div class="headlinks">
+  <button class="secondary" id="headerBag" onclick="go('Checkout')">
+   Bag (0)
+  </button>
+  <button class="login-button" id="headerLogin" onclick="accountAction()">
+   Login
+  </button>
+ </div>
+</header>
+<nav id="nav">
+</nav>
+<main>
+ <div class="note">
+  Local client demo: products, settings and orders use Firebase emulators. No real payments are collected.
+ </div>
+ <div id="view">
+ </div>
+</main>
+<footer>
+ RM Creation · Client Presentation Demo
+</footer>
+<section class="receipt" id="receipt">
+</section>
+<dialog aria-label="Product details" id="detail">
+</dialog>
+  <script src="js/reports.js"></script>
+  <script src="js/app.js"></script>
+  <script type="module" src="js/firebase-config.js"></script>
+  <script type="module" src="js/firebase-auth.js"></script>
+  <script type="module" src="js/firebase-db.js"></script>
+</body>
+</html>

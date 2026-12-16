@@ -1,0 +1,69 @@
+import { auth, googleProvider, ADMIN_UID } from "./firebase-config.js";
+
+import {
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  signInWithPopup,
+  sendPasswordResetEmail,
+  sendEmailVerification,
+  signOut,
+  onAuthStateChanged
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
+
+// Email Login
+async function emailLogin(email, password) {
+  return signInWithEmailAndPassword(auth, email, password);
+}
+
+// Customer Registration
+async function registerCustomer(email, password) {
+  const result = await createUserWithEmailAndPassword(
+    auth, email, password
+  );
+  await sendEmailVerification(result.user);
+  return result;
+}
+
+// Google Login
+async function googleLogin() {
+  return signInWithPopup(auth, googleProvider);
+}
+
+// Forgot Password
+async function resetPassword(email) {
+  return sendPasswordResetEmail(auth, email);
+}
+
+// Logout
+async function firebaseLogout() {
+  return signOut(auth);
+}
+
+// Admin Role Check
+function getUserRole(user) {
+  if (!user) return "";
+  return user.uid === ADMIN_UID ? "admin" : "customer";
+}
+
+window.RMAuth = {
+  emailLogin,
+  registerCustomer,
+  googleLogin,
+  resetPassword,
+  firebaseLogout,
+  getUserRole,
+  onChange: (callback) => onAuthStateChanged(auth, callback)
+};
+let previousUid = null;
+onAuthStateChanged(auth, (user) => {
+    const uid = user?.uid || null;
+    if (uid !== previousUid) { if (previousUid !== null) cart = {}; previousUid = uid; }
+    role = getUserRole(user);
+    username = user ? (user.email || user.uid) : '';
+
+    if (role === 'admin') {
+        go('Products');
+    } else {
+        go('Store');
+    }
+});

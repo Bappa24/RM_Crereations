@@ -1,0 +1,56 @@
+rules_version = '2';
+
+service cloud.firestore {
+    match /databases/{database}/documents {
+
+        function isAdmin() {
+            return request.auth != null
+                && request.auth.uid ==
+                'RA3iKhDB2dqX4UDjJZrKOM7vliVr';
+        }
+
+        function isOwner() {
+            return request.auth != null
+                && resource.data.customerUid == request.auth.uid;
+        }
+
+        match /products/{productId} {
+            allow read: if true;
+            allow write: if isAdmin();
+        }
+
+        match /settings/{settingId} {
+            allow read: if settingId in [
+                'categories',
+                'offers',
+                'shipping',
+                'payments',
+                'branding',
+                'websiteContent'
+            ];
+            allow write: if isAdmin();
+        }
+
+        match /order_requests/{requestId} {
+            allow read: if isAdmin() || isOwner();
+            allow write: if isAdmin();
+        }
+
+        match /orders/{orderId} {
+            allow read: if isAdmin() || isOwner();
+            allow write: if isAdmin();
+        }
+
+        match /payment_references/{utr} {
+            allow read, write: if false;
+        }
+
+        match /setup_checks/{documentId} {
+            allow read, write: if isAdmin();
+        }
+
+        match /{document=**} {
+            allow read, write: if false;
+        }
+    }
+}

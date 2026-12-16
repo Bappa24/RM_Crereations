@@ -1,0 +1,799 @@
+import { db, auth, ADMIN_UID } from "./firebase-config.js";
+
+import {
+    doc,
+    setDoc,
+    getDocFromServer,
+    serverTimestamp
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
+
+// Test Firestore Connection
+async function testConnection() {
+
+    if (auth.currentUser?.uid !== ADMIN_UID) {
+        throw new Error("Admin login required.");
+    }
+
+    const ref = doc(db, "setup_checks", "connection");
+
+    await setDoc(ref, {
+        project: "RM Creation",
+        status: "Connected",
+        updatedAt: serverTimestamp()
+    });
+
+    const snapshot = await getDocFromServer(ref);
+
+    console.log("Firestore Connected:", snapshot.data());
+
+    return snapshot.data();
+}
+
+window.RMDb = {
+    testConnection
+};
+import {
+    collection,
+    getDocsFromServer,
+    deleteDoc
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
+
+// Read Products
+async function loadProducts() {
+    const snapshot = await getDocsFromServer(
+        collection(db, "products")
+    );
+
+    return snapshot.docs.flatMap(d => {
+        const id = Number(d.id), p = d.data();
+        if (!/^\d+$/.test(d.id) || !Number.isSafeInteger(id) || String(id) !== d.id || typeof p.name !== 'string' || typeof p.category !== 'string' || !Number.isFinite(p.price) || p.price < 0 || !Number.isSafeInteger(p.stock) || p.stock < 0) {
+            console.warn('Skipping invalid product document:', d.id); return [];
+        }
+        return [{...p, id}];
+    });
+}
+
+// Save Product
+async function saveProductToDB(product) {
+    if (auth.currentUser?.uid !== ADMIN_UID) {
+        throw new Error("Admin access required.");
+    }
+
+    await setDoc(
+        doc(db, "products", String(product.id)),
+        product
+    );
+}
+
+// Delete Product
+async function deleteProductFromDB(id) {
+    if (auth.currentUser?.uid !== ADMIN_UID) {
+        throw new Error("Admin access required.");
+    }
+
+    await deleteDoc(
+        doc(db, "products", String(id))
+    );
+}
+
+window.RMDb.loadProducts = loadProducts;
+window.RMDb.saveProduct = saveProductToDB;
+window.RMDb.deleteProduct = deleteProductFromDB;
+async function syncProducts() {
+    try {
+        const [
+            products,
+            categories,
+            offers,
+            shipping,
+            paymentSettings,
+            branding,
+            content
+        ] = await Promise.all([
+            loadProducts(),
+            loadCategories(),
+            loadOffers(),
+            loadShipping(),
+            loadPayments(),
+            loadPublicSetting("branding"),
+            loadPublicSetting("websiteContent")
+        ]);
+
+        data.categories = Array.isArray(categories)
+            ? categories
+            : categoryList();
+
+        data.products = products;
+
+        data.offers = Array.isArray(offers)
+            ? offers
+            : [];
+
+        data.shipping = shipping?.shipping ?? 60;
+        data.freeAbove = shipping?.freeAbove ?? 1500;
+
+        data.payments = paymentSettings?.payments ?? {
+            cod: true,
+            upi: false,
+            card: false
+        };
+
+        data.paymentDetails =
+            paymentSettings?.paymentDetails ?? {
+                name: '',
+                upiId: '',
+                qr: ''
+            };
+
+        data.payments.card = false;
+        // Keep the old browser branding/content only until explicitly saved to Firebase.
+        if (branding) data.brandLogo = branding.logo || '';
+        if (content) data.websiteContent = content.content || {};
+        for (const id of Object.keys(cart)) {
+            if (!products.some(p => String(p.id) === id)) delete cart[id];
+        }
+        rmDataReady = true;
+        const warning = document.getElementById('rmDataWarning');
+        if (warning) warning.remove();
+        if (!categoryList().includes(category)) {
+            category = 'All';
+        }
+
+        render();
+
+        console.log("Firebase Data Loaded Successfully");
+
+    } catch (err) {
+        rmDataReady = false;
+        console.error("Data loading failed:", err);
+        let warning = document.getElementById('rmDataWarning');
+        if (!warning) {
+            warning = document.createElement('p'); warning.id='rmDataWarning';
+            warning.className='note'; warning.setAttribute('role','alert');
+            document.getElementById('view').before(warning);
+        }
+        warning.textContent='Firebase data unavailable. Check the local emulator and refresh.';
+    }
+}
+
+window.RMDb.syncProducts = syncProducts;
+
+async function loadPublicSetting(id) {
+    const snap = await getDocFromServer(doc(db,'settings',id));
+    return snap.exists() ? snap.data() : null;
+}
+async function savePublicSetting(id, value) {
+    if (auth.currentUser?.uid !== ADMIN_UID) throw new Error('Admin access required.');
+    if (new Blob([JSON.stringify(value)]).size > 900000) throw new Error('Settings are too large.');
+    await setDoc(doc(db,'settings',id), {...value, updatedAt:serverTimestamp()});
+}
+window.RMDb.saveBranding = logo => savePublicSetting('branding',{logo});
+window.RMDb.saveWebsiteContent = content => savePublicSetting('websiteContent',{content});
+syncProducts();
+import {
+    writeBatch
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
+
+async function bulkSaveProducts(products) {
+
+    if (auth.currentUser?.uid !== ADMIN_UID) {
+        throw new Error("Admin access required.");
+    }
+
+    if (!Array.isArray(products) ||
+        products.length === 0 ||
+        products.length > 400) {
+        throw new Error("Upload 1 to 400 products.");
+    }
+
+    const batch = writeBatch(db);
+
+    for (const product of products) {
+
+        const ref = doc(
+            db, "products", String(product.id)
+        );
+
+        batch.set(ref, product);
+    }
+
+    await batch.commit();
+
+    return products.length;
+}
+
+window.RMDb.bulkSaveProducts = bulkSaveProducts;
+// Load Categories
+async function loadCategories() {
+    const ref = doc(db, "settings", "categories");
+    const snapshot = await getDocFromServer(ref);
+
+    return snapshot.exists()
+        ? snapshot.data().items
+        : null;
+}
+
+// Save Categories
+async function saveCategories(categories) {
+    if (auth.currentUser?.uid !== ADMIN_UID) {
+        throw new Error("Admin access required.");
+    }
+
+    await setDoc(
+        doc(db, "settings", "categories"),
+        {
+            items: categories,
+            updatedAt: serverTimestamp()
+        }
+    );
+}
+
+window.RMDb.loadCategories = loadCategories;
+window.RMDb.saveCategories = saveCategories;
+async function renameCategoryInDB(oldName, newName, categories) {
+
+    if (auth.currentUser?.uid !== ADMIN_UID) {
+        throw new Error("Admin access required.");
+    }
+
+    const snapshot = await getDocsFromServer(
+        collection(db, "products")
+    );
+
+    const affected = snapshot.docs.filter(
+        d => d.data().category === oldName
+    );
+
+    if (affected.length > 400) {
+        throw new Error("Too many products to rename at once.");
+    }
+
+    const batch = writeBatch(db);
+
+    batch.set(doc(db, "settings", "categories"), {
+        items: categories,
+        updatedAt: serverTimestamp()
+    });
+
+    for (const product of affected) {
+        batch.update(product.ref, {
+            category: newName
+        });
+    }
+
+    await batch.commit();
+}
+
+window.RMDb.renameCategory = renameCategoryInDB;
+// Load Offers
+async function loadOffers() {
+    const ref = doc(db, "settings", "offers");
+    const snapshot = await getDocFromServer(ref);
+
+    return snapshot.exists()
+        ? snapshot.data().items
+        : null;
+}
+
+// Save Offers
+async function saveOffers(offers) {
+
+    if (auth.currentUser?.uid !== ADMIN_UID) {
+        throw new Error("Admin access required.");
+    }
+
+    await setDoc(
+        doc(db, "settings", "offers"),
+        {
+            items: offers,
+            updatedAt: serverTimestamp()
+        }
+    );
+}
+
+window.RMDb.loadOffers = loadOffers;
+window.RMDb.saveOffers = saveOffers;
+// Load Shipping Settings
+async function loadShipping() {
+    const ref = doc(db, "settings", "shipping");
+    const snapshot = await getDocFromServer(ref);
+
+    return snapshot.exists()
+        ? snapshot.data()
+        : null;
+}
+
+// Save Shipping Settings
+async function saveShipping(shipping, freeAbove) {
+
+    if (auth.currentUser?.uid !== ADMIN_UID) {
+        throw new Error("Admin access required.");
+    }
+
+    if (!Number.isFinite(shipping) || shipping < 0 ||
+        !Number.isFinite(freeAbove) || freeAbove < 0) {
+        throw new Error("Invalid shipping settings.");
+    }
+
+    await setDoc(
+        doc(db, "settings", "shipping"),
+        {
+            shipping: shipping,
+            freeAbove: freeAbove,
+            updatedAt: serverTimestamp()
+        }
+    );
+}
+
+window.RMDb.loadShipping = loadShipping;
+window.RMDb.saveShipping = saveShipping;
+// Load Payment Settings
+async function loadPayments() {
+    const ref = doc(db, "settings", "payments");
+    const snapshot = await getDocFromServer(ref);
+
+    return snapshot.exists()
+        ? snapshot.data()
+        : null;
+}
+
+// Save Payment Settings
+async function savePayments(payments, paymentDetails) {
+
+    if (auth.currentUser?.uid !== ADMIN_UID) {
+        throw new Error("Admin access required.");
+    }
+
+    const settings = {
+        payments,
+        paymentDetails
+    };
+
+    if (new Blob([JSON.stringify(settings)]).size > 900000) {
+        throw new Error("QR image is too large.");
+    }
+
+    await setDoc(
+        doc(db, "settings", "payments"),
+        {
+            ...settings,
+            updatedAt: serverTimestamp()
+        }
+    );
+}
+
+window.RMDb.loadPayments = loadPayments;
+window.RMDb.savePayments = savePayments;
+// Create Customer Order Request
+async function createOrderRequest(orderData) {
+
+    const user = auth.currentUser;
+
+    if (!user) {
+        throw new Error("Please login first.");
+    }
+
+    if (user.uid === ADMIN_UID) {
+        throw new Error("Please use a customer account.");
+    }
+
+    const items = orderData.items;
+
+    if (!items || Object.keys(items).length === 0 ||
+        Object.keys(items).length > 30 ||
+        Object.values(items).some(
+            q => !Number.isSafeInteger(q) || q <= 0
+        )) {
+        throw new Error("Invalid cart items.");
+    }
+
+    const requestRef = doc(
+        collection(db, "order_requests")
+    );
+
+    await setDoc(requestRef, {
+        customerUid: user.uid,
+        items: items,
+        recipient: orderData.recipient,
+        phone: orderData.phone,
+        address: orderData.address,
+        method: orderData.method,
+        coupon: orderData.coupon || "",
+        createdAt: serverTimestamp()
+    });
+
+    return requestRef.id;
+}
+
+window.RMDb.createOrderRequest = createOrderRequest;
+import {
+    query,
+    where
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
+
+// Load Order Requests
+async function loadOrderRequests() {
+
+    const user = auth.currentUser;
+
+    if (!user) return [];
+
+    const ref = collection(db, "order_requests");
+
+    const source = user.uid === ADMIN_UID
+        ? ref
+        : query(
+            ref,
+            where("customerUid", "==", user.uid)
+        );
+
+    const snapshot = await getDocsFromServer(source);
+
+    return snapshot.docs.map(d => ({
+        ...d.data(),
+        id: d.id
+    }));
+}
+
+window.RMDb.loadOrderRequests = loadOrderRequests;
+import {
+    runTransaction
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
+
+async function confirmOrderInDB(requestId, gstRate = 0) {
+
+    if (auth.currentUser?.uid !== ADMIN_UID) {
+        throw new Error("Admin access required.");
+    }
+
+    gstRate = Number(gstRate);
+
+    if (!Number.isFinite(gstRate) ||
+        gstRate < 0 || gstRate > 100) {
+        throw new Error("Invalid GST rate.");
+    }
+
+    return runTransaction(db, async tx => {
+
+        const requestRef = doc(db, "order_requests", requestId);
+        const orderRef = doc(db, "orders", requestId);
+
+        const requestSnap = await tx.get(requestRef);
+        const orderSnap = await tx.get(orderRef);
+
+        if (!requestSnap.exists()) {
+            throw new Error("Order request not found.");
+        }
+
+        const r = requestSnap.data();
+        if (r.method !== "cod") {
+    throw new Error(
+        "UPI orders must use the new UTR checkout."
+    );
+}
+
+        if (orderSnap.exists() || r.status === "Confirmed") {
+            throw new Error("Order already confirmed.");
+        }
+
+        const entries = Object.entries(r.items || {});
+
+        if (!entries.length || entries.length > 30) {
+            throw new Error("Invalid order items.");
+        }
+
+        const offersSnap = await tx.get(
+            doc(db, "settings", "offers")
+        );
+
+        const shippingSnap = await tx.get(
+            doc(db, "settings", "shipping")
+        );
+
+        const paymentsSnap = await tx.get(
+            doc(db, "settings", "payments")
+        );
+
+        const payments = paymentsSnap.data()?.payments ||
+            { cod: true, upi: false };
+
+        if (!["cod", "upi"].includes(r.method) ||
+            payments[r.method] !== true) {
+            throw new Error("Payment method unavailable.");
+        }
+
+        const offers = offersSnap.data()?.items || [];
+        const shippingSettings = shippingSnap.data() || {
+            shipping: 60,
+            freeAbove: 1500
+        };
+
+        let subtotalPaise = 0;
+        const lines = [];
+        const stockUpdates = [];
+
+        for (const [id, qty] of entries) {
+
+            if (!/^\d+$/.test(id) ||
+                !Number.isSafeInteger(qty) || qty <= 0) {
+                throw new Error("Invalid product quantity.");
+            }
+
+            const productRef = doc(db, "products", id);
+            const productSnap = await tx.get(productRef);
+
+            if (!productSnap.exists()) {
+                throw new Error("Product not found: " + id);
+            }
+
+            const p = productSnap.data();
+
+            if (!Number.isSafeInteger(p.stock) ||
+                p.stock < qty) {
+                throw new Error("Insufficient stock: " + p.name);
+            }
+
+            if (!Number.isFinite(p.price) || p.price < 0) {
+                throw new Error("Invalid product price.");
+            }
+
+            subtotalPaise += Math.round(p.price * 100) * qty;
+
+            lines.push({
+                productId: Number(id),
+                name: p.name,
+                category: p.category,
+                price: p.price,
+                q: qty
+            });
+
+            stockUpdates.push({
+                ref: productRef,
+                stock: p.stock - qty
+            });
+        }
+
+        const coupon = offers.find(o =>
+            o.active && o.code === r.coupon
+        );
+
+        if (r.coupon && !coupon) {
+            throw new Error("Coupon is no longer valid.");
+        }
+
+        const percent = coupon?.percent || 0;
+
+        if (!Number.isFinite(percent) ||
+            percent < 0 || percent > 100 ||
+            !Number.isSafeInteger(subtotalPaise)) {
+            throw new Error("Invalid order amount.");
+        }
+
+        if (![shippingSettings.shipping,
+              shippingSettings.freeAbove].every(
+                n => Number.isFinite(n) && n >= 0
+              )) {
+            throw new Error("Invalid shipping settings.");
+        }
+
+        const discountPaise = Math.round(
+            subtotalPaise * percent / 100
+        );
+
+        const shippingPaise =
+            subtotalPaise >= shippingSettings.freeAbove * 100
+            ? 0
+            : Math.round(shippingSettings.shipping * 100);
+
+        const gstPaise = Math.round(
+            (subtotalPaise - discountPaise) * gstRate / 100
+        );
+
+        const totalPaise = subtotalPaise - discountPaise
+            + shippingPaise + gstPaise;
+
+        if (!Number.isSafeInteger(totalPaise)) {
+            throw new Error("Invalid order total.");
+        }
+
+        const now = new Date().toISOString();
+
+        const confirmedOrder = {
+            id: requestId,
+            customerUid: r.customerUid,
+            recipient: r.recipient,
+            phone: r.phone,
+            address: r.address,
+            method: r.method,
+            items: r.items,
+            lines,
+            code: coupon?.code || "",
+            subtotal: subtotalPaise / 100,
+            discount: discountPaise / 100,
+            shipping: shippingPaise / 100,
+            gstRate,
+            gstAmount: gstPaise / 100,
+            total: totalPaise / 100,
+            status: "Confirmed",
+            paymentStatus: r.method === "cod"
+                ? "Pending COD"
+                : "Awaiting reference",
+            created: r.createdAt?.toDate().toISOString() || now,
+            confirmed: now,
+            confirmedAt: serverTimestamp(),
+            events: [
+                { status: "New",
+                  at: r.createdAt?.toDate().toISOString() || now },
+                { status: "Confirmed", at: now }
+            ]
+        };
+
+        for (const item of stockUpdates) {
+            tx.update(item.ref, {
+                stock: item.stock
+            });
+        }
+
+        tx.set(orderRef, confirmedOrder);
+
+        tx.update(requestRef, {
+            status: "Confirmed",
+            orderId: requestId,
+            confirmedAt: serverTimestamp()
+        });
+
+        return requestId;
+    });
+}
+
+window.RMDb.confirmOrder = confirmOrderInDB;
+// Load Confirmed Orders
+async function loadOrders() {
+
+    const user = auth.currentUser;
+
+    if (!user) return [];
+
+    const ref = collection(db, "orders");
+
+    const source = user.uid === ADMIN_UID
+        ? ref
+        : query(
+            ref,
+            where("customerUid", "==", user.uid)
+        );
+
+    const snapshot = await getDocsFromServer(source);
+
+    return snapshot.docs.map(d => ({
+        ...d.data(),
+        id: d.id
+    })).sort((a, b) =>
+        new Date(b.created) - new Date(a.created)
+    );
+}
+
+window.RMDb.loadOrders = loadOrders;
+async function updateOrderStatus(
+    orderId, newStatus, courier = "", awb = ""
+) {
+    if (auth.currentUser?.uid !== ADMIN_UID) {
+        throw new Error("Admin access required.");
+    }
+
+    const stages = [
+        "Confirmed",
+        "Packed",
+        "Shipped",
+        "Delivered"
+    ];
+
+    const ref = doc(db, "orders", orderId);
+
+    await runTransaction(db, async tx => {
+
+        const snapshot = await tx.get(ref);
+
+        if (!snapshot.exists()) {
+            throw new Error("Order not found.");
+        }
+
+        const order = snapshot.data();
+        if (
+    order.method === "upi" &&
+    order.paymentStatus !== "Verified"
+) {
+    throw new Error(
+        "Verify UPI payment before processing this order."
+    );
+}
+
+        const current = stages.indexOf(order.status);
+        const next = stages.indexOf(newStatus);
+
+        if (current < 0 || next < 0 ||
+            next !== current + 1) {
+            throw new Error("Invalid status update.");
+        }
+
+        const updates = {
+            status: newStatus,
+            updatedAt: serverTimestamp(),
+            events: [
+                ...(order.events || []),
+                {
+                    status: newStatus,
+                    at: new Date().toISOString()
+                }
+            ]
+        };
+
+        if (newStatus === "Shipped") {
+
+            courier = courier.trim();
+            awb = awb.trim();
+
+            if (!courier || !awb) {
+                throw new Error(
+                    "Courier name and tracking number required."
+                );
+            }
+
+            if (order.method === "upi" &&
+                order.paymentStatus !== "Verified") {
+                throw new Error("Verify payment before shipping.");
+            }
+
+            updates.courier = courier;
+            updates.awb = awb;
+            updates.shippedAt = serverTimestamp();
+        }
+
+        if (newStatus === "Delivered") {
+            updates.deliveredAt = serverTimestamp();
+        }
+
+        tx.update(ref, updates);
+    });
+}
+
+window.RMDb.updateOrderStatus = updateOrderStatus;
+// UPI Payment Verification
+
+import {
+    functions,
+    LOCAL_MODE
+} from "./firebase-config.js";
+
+import {
+    httpsCallable
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-functions.js";
+
+async function verifyUPIPayment(orderId, decision) {
+
+    if (!LOCAL_MODE) {
+        throw new Error("Local testing only.");
+    }
+
+    if (auth.currentUser?.uid !== ADMIN_UID) {
+        throw new Error("Admin access required.");
+    }
+
+    if (!["Verified", "Rejected"].includes(decision)) {
+        throw new Error("Invalid payment decision.");
+    }
+
+    const verify = httpsCallable(
+        functions,
+        "verifyUPIPayment"
+    );
+
+    const result = await verify({
+        orderId,
+        decision
+    });
+
+    return result.data;
+}
+
+window.RMDb.verifyUPIPayment = verifyUPIPayment;

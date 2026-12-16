@@ -1,0 +1,828 @@
+
+const { onCall, HttpsError } =
+    require("firebase-functions/v2/https");
+
+const { initializeApp } =
+    require("firebase-admin/app");
+
+const { getFirestore, FieldValue } =
+    require("firebase-admin/firestore");
+
+initializeApp();
+
+const db = getFirestore();
+const REGION = "asia-south1";
+const GST_RATE = 0;
+const ADMIN_UID = "RA3iKhDB2dqX4UDjJZrKOM7vliVr";
+
+// LOCAL TESTING PROTECTION
+
+function checkLocalMode() {
+
+    if (
+        !process.env.FIRESTORE_EMULATOR_HOST ||
+        !process.env.FIREBASE_AUTH_EMULATOR_HOST
+    ) {
+        throw new HttpsError(
+            "failed-precondition",
+            "Local testing only."
+        );
+    }
+}
+
+// SECURE PRICING CALCULATION
+
+async function calculatePricing(tx, items, coupon) {
+
+    if (
+        !items ||
+        typeof items !== "object" ||
+        Array.isArray(items)
+    ) {
+        throw new HttpsError(
+            "invalid-argument",
+            "Invalid cart."
+        );
+    }
+
+    const entries = Object.entries(items);
+
+    if (!entries.length || entries.length > 30) {
+        throw new HttpsError(
+            "invalid-argument",
+            "Invalid cart size."
+        );
+    }
+
+    let subtotal = 0;
+    const lines = [];
+    const stockUpdates = [];
+
+    for (const [id, qty] of entries) {
+
+        if (
+            !/^\d+$/.test(id) ||
+            !Number.isSafeInteger(qty) ||
+            qty <= 0 ||
+            qty > 1000
+        ) {
+            throw new HttpsError(
+                "invalid-argument",
+                "Invalid quantity."
+            );
+        }
+
+        const ref = db.collection("products").doc(id);
+
+        const snap = await tx.get(ref);
+
+        if (!snap.exists) {
+            throw new HttpsError(
+                "not-found",
+                "Product not found."
+            );
+        }
+
+        const p = snap.data();
+
+        if (
+            !Number.isSafeInteger(p.stock) ||
+            p.stock < qty
+        ) {
+            throw new HttpsError(
+                "failed-precondition",
+                "Insufficient stock: " + p.name
+            );
+        }
+
+        if (
+            !Number.isFinite(p.price) ||
+            p.price < 0
+        ) {
+            throw new HttpsError(
+                "failed-precondition",
+                "Invalid product price."
+            );
+        }
+
+        if (!/^\d+$/.test(id) || !Number.isSafeInteger(Number(id)) || String(Number(id)) !== id || typeof p.name !== 'string' || !p.name.trim() || typeof p.category !== 'string' || !p.category.trim()) {
+            throw new HttpsError('failed-precondition','Invalid product data.');
+        }
+        subtotal += Math.round(p.price * 100) * qty;
+
+        lines.push({
+            productId: Number(id),
+            name: p.name,
+            category: p.category,
+            price: p.price,
+            q: qty
+        });
+
+        stockUpdates.push({
+            ref,
+            stock: p.stock - qty
+        });
+    }
+
+    const offersSnap = await tx.get(
+        db.doc("settings/offers")
+    );
+
+    const shippingSnap = await tx.get(
+        db.doc("settings/shipping")
+    );
+
+    const offers = offersSnap.data()?.items || [];
+
+    const offer = offers.find(
+        o => o.active === true &&
+             o.code === coupon
+    );
+
+    if (coupon && !offer) {
+        throw new HttpsError(
+            "invalid-argument",
+            "Invalid coupon."
+        );
+    }
+
+    const settings = shippingSnap.data() || {
+        shipping: 60,
+        freeAbove: 1500
+    };
+
+    const percent = offer?.percent ?? 0;
+
+    if (
+        !Number.isSafeInteger(subtotal) ||
+        !Number.isFinite(percent) ||
+        percent < 0 ||
+        percent > 100 ||
+        ![
+            settings.shipping,
+            settings.freeAbove
+        ].every(n => Number.isFinite(n) && n >= 0)
+    ) {
+        throw new HttpsError(
+            "failed-precondition",
+            "Invalid pricing settings."
+        );
+    }
+
+    const discount = Math.round(
+        subtotal * percent / 100
+    );
+
+    const shipping =
+        subtotal >= settings.freeAbove * 100
+            ? 0
+            : Math.round(settings.shipping * 100);
+
+    const gst = Math.round(
+        (subtotal - discount) * GST_RATE / 100
+    );
+
+    const total =
+        subtotal - discount + shipping + gst;
+
+    if (!Number.isSafeInteger(total)) {
+        throw new HttpsError(
+            "failed-precondition",
+            "Invalid total."
+        );
+    }
+
+    return {
+        subtotal: subtotal / 100,
+        discount: discount / 100,
+        shipping: shipping / 100,
+        gstRate: GST_RATE,
+        gst: gst / 100,
+        total: total / 100,
+        totalPaise: total,
+        lines,
+        stockUpdates
+    };
+}
+
+// CALCULATE CHECKOUT
+
+exports.calculateCheckout = onCall(
+    { region: REGION },
+    async request => {
+
+        checkLocalMode();
+
+        if (!request.auth) {
+            throw new HttpsError(
+                "unauthenticated",
+                "Login required."
+            );
+        }
+
+        return db.runTransaction(async tx => {
+
+            const result = await calculatePricing(
+                tx,
+                request.data?.items,
+                String(request.data?.coupon || "")
+                    .trim().toUpperCase()
+            );
+
+            const {
+                stockUpdates,
+                lines,
+                ...amounts
+            } = result;
+
+            return amounts;
+        });
+    }
+);
+
+// AUTOMATIC ORDER CONFIRMATION
+
+exports.placeOrder = onCall(
+    { region: REGION },
+    async request => {
+
+        checkLocalMode();
+
+        if (!request.auth) {
+            throw new HttpsError(
+                "unauthenticated",
+                "Login required."
+            );
+        }
+
+        const uid = request.auth.uid;
+
+        if (uid === ADMIN_UID) {
+            throw new HttpsError(
+                "permission-denied",
+                "Customer login required."
+            );
+        }
+
+        const input = request.data || {};
+
+        const recipient =
+            String(input.recipient || "").trim();
+
+        const phone =
+            String(input.phone || "").trim();
+
+        const address =
+            String(input.address || "").trim();
+
+        const method = input.method;
+
+        const coupon =
+            String(input.coupon || "")
+                .trim().toUpperCase();
+
+        const utr =
+            String(input.utr || "").trim();
+
+        const requestId =
+            String(input.requestId || "");
+
+        if (
+            !recipient ||
+            recipient.length > 150 ||
+            !address ||
+            address.length > 1000 ||
+            !/^[6-9]\d{9}$/.test(phone)
+        ) {
+            throw new HttpsError(
+                "invalid-argument",
+                "Invalid delivery details."
+            );
+        }
+
+        if (!["cod", "upi"].includes(method)) {
+            throw new HttpsError(
+                "invalid-argument",
+                "Invalid payment method."
+            );
+        }
+
+        // MANDATORY UTR
+
+        if (
+            method === "upi" &&
+            !/^\d{12}$/.test(utr)
+        ) {
+            throw new HttpsError(
+                "invalid-argument",
+                "Enter a valid 12-digit UTR number."
+            );
+        }
+
+        if (
+            !/^[a-zA-Z0-9-]{20,80}$/.test(requestId)
+        ) {
+            throw new HttpsError(
+                "invalid-argument",
+                "Invalid request ID."
+            );
+        }
+
+        if (
+            !Number.isSafeInteger(
+                input.expectedTotalPaise
+            ) ||
+            input.expectedTotalPaise < 0
+        ) {
+            throw new HttpsError(
+                "invalid-argument",
+                "Invalid checkout amount."
+            );
+        }
+
+        const orderId = uid + "_" + requestId;
+
+        const orderRef = db
+            .collection("orders")
+            .doc(orderId);
+
+        const now = new Date().toISOString();
+
+        const year = new Intl.DateTimeFormat(
+            "en-GB",
+            {
+                timeZone: "Asia/Kolkata",
+                year: "numeric"
+            }
+        ).format(new Date(now));
+
+        const counterRef = db
+            .collection("order_counters")
+            .doc(year);
+
+        return db.runTransaction(async tx => {
+
+            // DUPLICATE ORDER PROTECTION
+
+            const existing = await tx.get(orderRef);
+
+            if (existing.exists) {
+
+                const old = existing.data();
+
+                return {
+                    orderId,
+                    orderNumber: old.orderNumber || null,
+                    total: old.total,
+                    status: old.status
+                };
+            }
+
+            // PAYMENT SETTINGS
+
+            const paymentsSnap = await tx.get(
+                db.doc("settings/payments")
+            );
+
+            const payments =
+                paymentsSnap.data()?.payments ||
+                {
+                    cod: true,
+                    upi: false
+                };
+
+            if (payments[method] !== true) {
+                throw new HttpsError(
+                    "failed-precondition",
+                    "Payment method unavailable."
+                );
+            }
+
+            if (method === 'upi' && paymentsSnap.data()?.paymentDetails?.upiId !== 'test@example') {
+                throw new HttpsError('failed-precondition','Only demo UPI settings are allowed.');
+            }
+
+            // DUPLICATE UTR PROTECTION
+
+            let utrRef = null;
+
+            if (method === "upi") {
+
+                utrRef = db
+                    .collection("payment_references")
+                    .doc(utr);
+
+                const utrSnap = await tx.get(utrRef);
+
+                if (utrSnap.exists) {
+                    throw new HttpsError(
+                        "already-exists",
+                        "UTR number already used."
+                    );
+                }
+            }
+
+            // FINAL PRICE VALIDATION
+
+            const price = await calculatePricing(
+                tx,
+                input.items,
+                coupon
+            );
+
+            if (
+                price.totalPaise !==
+                input.expectedTotalPaise
+            ) {
+                throw new HttpsError(
+                    "failed-precondition",
+                    "Order amount changed. Refresh checkout."
+                );
+            }
+
+            // AUTOMATIC ORDER NUMBER
+
+            const counterSnap = await tx.get(counterRef);
+
+            const lastNumber = counterSnap.exists
+                ? counterSnap.data().lastNumber
+                : 0;
+
+            if (
+                !Number.isSafeInteger(lastNumber) ||
+                lastNumber < 0 ||
+                !Number.isSafeInteger(lastNumber + 1)
+            ) {
+                throw new HttpsError(
+                    "failed-precondition",
+                    "Invalid order counter."
+                );
+            }
+
+            const nextNumber = lastNumber + 1;
+
+            const orderNumber =
+                "RM-" +
+                year +
+                "-" +
+                String(nextNumber).padStart(5, "0");
+
+            // SAVE COUNTER
+
+            tx.set(
+                counterRef,
+                {
+                    lastNumber: nextNumber,
+                    updatedAt:
+                        FieldValue.serverTimestamp()
+                },
+                { merge: true }
+            );
+
+            // AUTOMATIC STOCK DEDUCTION
+
+            for (const item of price.stockUpdates) {
+
+                tx.update(item.ref, {
+                    stock: item.stock
+                });
+            }
+
+            // SAVE CONFIRMED ORDER
+
+            tx.set(orderRef, {
+
+                id: orderId,
+
+                orderNumber,
+
+                customerUid: uid,
+
+                recipient,
+                phone,
+                address,
+                method,
+
+                utr: method === "upi"
+                    ? utr
+                    : "",
+
+                items: input.items,
+                lines: price.lines,
+                code: coupon,
+
+                subtotal: price.subtotal,
+                discount: price.discount,
+                shipping: price.shipping,
+
+                gstRate: price.gstRate,
+                gstAmount: price.gst,
+
+                total: price.total,
+
+                status: "Confirmed",
+
+                paymentStatus: method === "upi"
+                    ? "Pending review"
+                    : "Pending COD",
+
+                stockRestored: false,
+
+                created: now,
+                confirmed: now,
+
+                confirmedAt:
+                    FieldValue.serverTimestamp(),
+
+                events: [
+                    {
+                        status: "New",
+                        at: now
+                    },
+                    {
+                        status: "Confirmed",
+                        at: now
+                    }
+                ]
+            });
+
+            // SAVE UTR REFERENCE
+
+            if (utrRef !== null) {
+
+                tx.set(utrRef, {
+
+                    orderId,
+                    orderNumber,
+
+                    customerUid: uid,
+
+                    status: "Pending review",
+
+                    createdAt:
+                        FieldValue.serverTimestamp()
+                });
+            }
+
+            return {
+                orderId,
+                orderNumber,
+                total: price.total,
+                status: "Confirmed"
+            };
+        });
+    }
+);
+
+// ADMIN UPI PAYMENT VERIFICATION
+
+exports.verifyUPIPayment = onCall(
+    { region: REGION },
+    async request => {
+
+        checkLocalMode();
+
+        if (request.auth?.uid !== ADMIN_UID) {
+            throw new HttpsError(
+                "permission-denied",
+                "Admin access required."
+            );
+        }
+
+        const orderId = request.data?.orderId;
+        const decision = request.data?.decision;
+
+        if (
+            typeof orderId !== "string" ||
+            !/^[A-Za-z0-9_-]{1,200}$/.test(orderId) ||
+            !["Verified", "Rejected"].includes(decision)
+        ) {
+            throw new HttpsError(
+                "invalid-argument",
+                "Invalid verification request."
+            );
+        }
+
+        const orderRef = db
+            .collection("orders")
+            .doc(orderId);
+
+        return db.runTransaction(async tx => {
+
+            const snapshot = await tx.get(orderRef);
+
+            if (!snapshot.exists) {
+                throw new HttpsError(
+                    "not-found",
+                    "Order not found."
+                );
+            }
+
+            const order = snapshot.data();
+
+            if (
+                order.method !== "upi" ||
+                !/^\d{12}$/.test(order.utr || "")
+            ) {
+                throw new HttpsError(
+                    "failed-precondition",
+                    "Valid UPI reference required."
+                );
+            }
+
+            if (
+                order.paymentStatus !== "Pending review" ||
+                order.status !== "Confirmed"
+            ) {
+                throw new HttpsError(
+                    "failed-precondition",
+                    "Order is not eligible for verification."
+                );
+            }
+
+            const utrRef = db
+                .collection("payment_references")
+                .doc(order.utr);
+
+            const utrSnap = await tx.get(utrRef);
+
+            if (
+                !utrSnap.exists ||
+                utrSnap.data().orderId !== orderId ||
+                utrSnap.data().customerUid !==
+                    order.customerUid ||
+                utrSnap.data().status !== "Pending review"
+            ) {
+                throw new HttpsError(
+                    "failed-precondition",
+                    "Payment reference mismatch."
+                );
+            }
+
+            // STOCK RESTORATION
+
+            const stockUpdates = [];
+
+            if (decision === "Rejected") {
+
+                if (order.stockRestored === true) {
+                    throw new HttpsError(
+                        "failed-precondition",
+                        "Stock already restored."
+                    );
+                }
+
+                const entries = Object.entries(
+                    order.items || {}
+                );
+
+                if (
+                    !entries.length ||
+                    entries.length > 30
+                ) {
+                    throw new HttpsError(
+                        "failed-precondition",
+                        "Invalid order items."
+                    );
+                }
+
+                for (const [id, qty] of entries) {
+
+                    if (
+                        !/^\d+$/.test(id) ||
+                        !Number.isSafeInteger(qty) ||
+                        qty <= 0
+                    ) {
+                        throw new HttpsError(
+                            "failed-precondition",
+                            "Invalid order quantity."
+                        );
+                    }
+
+                    const productRef = db
+                        .collection("products")
+                        .doc(id);
+
+                    const productSnap =
+                        await tx.get(productRef);
+
+                    if (!productSnap.exists) {
+                        throw new HttpsError(
+                            "not-found",
+                            "Product not found: " + id
+                        );
+                    }
+
+                    const stock =
+                        productSnap.data().stock;
+
+                    if (
+                        !Number.isSafeInteger(stock) ||
+                        stock < 0 ||
+                        !Number.isSafeInteger(stock + qty)
+                    ) {
+                        throw new HttpsError(
+                            "failed-precondition",
+                            "Invalid product stock."
+                        );
+                    }
+
+                    stockUpdates.push({
+                        ref: productRef,
+                        stock: stock + qty
+                    });
+                }
+            }
+
+            // ALL READS COMPLETED
+
+            for (const item of stockUpdates) {
+
+                tx.update(item.ref, {
+                    stock: item.stock
+                });
+            }
+
+            const now = new Date().toISOString();
+
+            const events = [
+                ...(order.events || []),
+                {
+                    status: "Payment " + decision,
+                    at: now
+                }
+            ];
+
+            if (decision === "Rejected") {
+
+                events.push({
+                    status: "Cancelled",
+                    at: now
+                });
+            }
+
+            // UPDATE PAYMENT AND ORDER STATUS
+
+            tx.update(orderRef, {
+
+                paymentStatus: decision,
+
+                status: decision === "Rejected"
+                    ? "Cancelled"
+                    : order.status,
+
+                stockRestored:
+                    decision === "Rejected",
+
+                ...(decision === "Rejected" ? {
+
+                    cancelledAt:
+                        FieldValue.serverTimestamp(),
+
+                    cancellationReason:
+                        "UPI payment rejected"
+
+                } : {}),
+
+                paymentReviewedAt:
+                    FieldValue.serverTimestamp(),
+
+                paymentReviewedBy:
+                    request.auth.uid,
+
+                updatedAt:
+                    FieldValue.serverTimestamp(),
+
+                events
+            });
+
+            // UPDATE UTR STATUS
+
+            tx.update(utrRef, {
+
+                status: decision,
+
+                reviewedAt:
+                    FieldValue.serverTimestamp(),
+
+                reviewedBy:
+                    request.auth.uid
+            });
+
+            return {
+                orderId,
+
+                orderNumber:
+                    order.orderNumber || null,
+
+                paymentStatus: decision,
+
+                status: decision === "Rejected"
+                    ? "Cancelled"
+                    : order.status
+            };
+        });
+    }
+);
+
+// RM CREATION BACKEND END
